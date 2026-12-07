@@ -1,0 +1,5 @@
+alpaca-py
+pandas-ta-classic
+requests
+finnhub-python
+vaderSentiment
