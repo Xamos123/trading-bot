@@ -55,6 +55,6 @@ jobs:
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add cooldowns.json posiciones_meta.json || true
+          git add *.json || true
           git commit -m "Actualizar estado del bot [skip ci]" || true
           git push || true
