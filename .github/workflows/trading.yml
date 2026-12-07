@@ -1,0 +1,60 @@
+name: Bot de Trading en la Nube
+
+on:
+  schedule:
+    # Ejecuta el guardián cada 15 minutos (de 14:35 a 20:50 UTC, L-V)
+    - cron: '35,50 14-20 * * 1-5'
+    # Ejecuta el bot maestro a las 21:05 UTC (22:05 España, L-V)
+    - cron: '5 21 * * 1-5'
+  workflow_dispatch: # Permite ejecutarlo manualmente con un botón
+
+# Damos permisos de escritura para que el bot pueda guardar los JSON de estado (cooldowns y meta)
+permissions:
+  contents: write
+
+jobs:
+  ejecutar-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+      
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+      
+      - name: Ejecutar Guardián (Cada 15 min)
+        if: github.event.schedule != '5 21 * * 1-5'
+        env:
+          ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
+          ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
+          T212_KEY: ${{ secrets.T212_KEY }}
+          T212_SECRET: ${{ secrets.T212_SECRET }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python gestion_posiciones.py
+        
+      - name: Ejecutar Bot Maestro (22:05)
+        if: github.event.schedule == '5 21 * * 1-5'
+        env:
+          ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
+          ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
+          T212_KEY: ${{ secrets.T212_KEY }}
+          T212_SECRET: ${{ secrets.T212_SECRET }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FINNHUB_KEY: ${{ secrets.FINNHUB_KEY }}
+        run: python bot_maestro.py
+
+      # Guardar los archivos JSON de estado en el repositorio (Muy importante)
+      - name: Guardar estado de los JSON
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add cooldowns.json posiciones_meta.json || true
+          git commit -m "Actualizar estado del bot [skip ci]" || true
+          git push || true
