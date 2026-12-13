@@ -1,14 +1,22 @@
 name: Bot de Trading en la Nube
 
 on:
-  schedule:
-    # Ejecuta el guardián cada 15 minutos (de 14:35 a 20:50 UTC, L-V)
-    - cron: '35,50 14-20 * * 1-5'
-    # Ejecuta el bot maestro a las 21:05 UTC (22:05 España, L-V)
-    - cron: '5 21 * * 1-5'
-  workflow_dispatch: # Permite ejecutarlo manualmente con un botón
+  # Desactivamos el reloj interno de GitHub (causante de los retrasos)
+  # schedule:
+  #   - cron: '35,50 14-20 * * 1-5'
+  #   - cron: '5 21 * * 1-5'
+  
+  workflow_dispatch:
+    inputs:
+      script:
+        description: 'Script a ejecutar (guardian o maestro)'
+        required: true
+        default: 'guardian'
+        type: choice
+        options:
+          - guardian
+          - maestro
 
-# Damos permisos de escritura para que el bot pueda guardar los JSON de estado (cooldowns y meta)
 permissions:
   contents: write
 
@@ -27,8 +35,8 @@ jobs:
       - name: Instalar dependencias
         run: pip install -r requirements.txt
       
-      - name: Ejecutar Guardián (Cada 15 min)
-        if: github.event.schedule != '5 21 * * 1-5'
+      - name: Ejecutar Guardián
+        if: ${{ github.event.inputs.script == 'guardian' }}
         env:
           ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
           ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
@@ -38,8 +46,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python gestion_posiciones.py
         
-      - name: Ejecutar Bot Maestro (22:05)
-        if: github.event.schedule == '5 21 * * 1-5'
+      - name: Ejecutar Bot Maestro
+        if: ${{ github.event.inputs.script == 'maestro' }}
         env:
           ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
           ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
@@ -48,9 +56,9 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           FINNHUB_KEY: ${{ secrets.FINNHUB_KEY }}
+          BARGO_API_KEY: ${{ secrets.BARGO_API_KEY }}
         run: python bot_maestro.py
 
-      # Guardar los archivos JSON de estado en el repositorio (Muy importante)
       - name: Guardar estado de los JSON
         run: |
           git config --local user.email "action@github.com"
