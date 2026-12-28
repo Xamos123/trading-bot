@@ -6,12 +6,13 @@ from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 import json
 import os
 import time
 import finnhub
-import pandas_market_calendars as mcal
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+import pandas_market_calendars as mcal
 
 
 # --- 1. CLAVES DESDE GITHUB SECRETS ---
@@ -44,6 +45,11 @@ RIESGO_POR_OPERACION = 0.03
 MAX_INVERSION_POR_OPERACION = 0.10
 MAX_OPERACIONES_DIA = 2
 DIAS_COOLDOWN = 3
+DIAS_MAX_SEÑAL_BARGO = 10
+UMBRAL_SENTIMIENTO_VENTA = -0.20
+
+TZ_MADRID = ZoneInfo("Europe/Madrid")
+TZ_NY = ZoneInfo("America/New_York")
 
 finnhub_client = finnhub.Client(api_key=FINNHUB_KEY) if FINNHUB_KEY else None
 analyzer = SentimentIntensityAnalyzer()
@@ -62,7 +68,14 @@ alpaca_client = StockHistoricalDataClient(ALPACA_KEY, ALPACA_SECRET)
 t212_auth = HTTPBasicAuth(T212_KEY, T212_SECRET)
 T212_BASE_URL = "https://demo.trading212.com/api/v0"
 
-# --- 4. FUNCIONES ---
+# --- 4. UTILIDADES DE FECHA ---
+def ahora_madrid():
+    return datetime.now(TZ_MADRID)
+
+def hoy_madrid_str():
+    return ahora_madrid().strftime('%Y-%m-%d')
+
+# --- 5. FUNCIONES AUXILIARES ---
 def enviar_telegram(mensaje):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": mensaje, "parse_mode": "HTML"}
@@ -75,152 +88,292 @@ def sentimiento_noticias(ticker):
     if not finnhub_client:
         return 0.0
     try:
-        fecha_hoy = datetime.now().strftime('%Y-%m-%d')
-        fecha_ayer = (datetime.now() - timedelta(days=2)).strftime('%Y-%m-%d')
+        fecha_hoy = ahora_madrid().strftime('%Y-%m-%d')
+        fecha_ayer = (ahora_madrid() - timedelta(days=2)).strftime('%Y-%m-%d')
         noticias = finnhub_client.company_news(ticker, _from=fecha_ayer, to=fecha_hoy)
         if not noticias:
             return 0.0
-        scores = [analyzer.polarity_scores(n['headline'])['compound'] for n in noticias[:3]]
+        scores = [analyzer.polarity_scores(n.get('headline', ''))['compound'] for n in noticias[:3]]
         return sum(scores) / len(scores) if scores else 0.0
-    except:
+    except Exception:
         return 0.0
 
-def peticion_segura(url, auth_obj=None, metodo="GET", json_data=None):
+def peticion_segura(url, auth_obj=None, metodo="GET", json_data=None, headers=None):
+    espera = 3
     for intento in range(3):
         try:
             if metodo == "GET":
-                resp = requests.get(url, auth=auth_obj, timeout=10)
+                resp = requests.get(url, auth=auth_obj, timeout=12, headers=headers)
+            elif metodo == "POST":
+                resp = requests.post(url, auth=auth_obj, json=json_data, timeout=12, headers=headers)
+            elif metodo == "DELETE":
+                resp = requests.delete(url, auth=auth_obj, timeout=12, headers=headers)
             else:
-                resp = requests.post(url, auth=auth_obj, json=json_data, timeout=10)
-            if resp.status_code in [200, 201]:
+                return None
+
+            if resp.status_code in [200, 201, 204]:
                 return resp
-            print(f"HTTP {resp.status_code} en {url}: {resp.text[:200]}")
+
+            # Si T212 pide esperar (429), respetar retryAfterSeconds si viene en JSON o header
+            wait = espera
+            if resp.status_code == 429:
+                try:
+                    data = resp.json()
+                    wait = int(data.get("retryAfterSeconds", espera))
+                except Exception:
+                    wait = espera
+                wait = min(max(wait, 3), 30)
+
+            print(f"HTTP {resp.status_code} en {metodo} {url}: {resp.text[:200]}")
         except Exception as e:
-            print(f"Error en petición a {url}: {e}")
-        time.sleep(3)
+            print(f"Error en {metodo} {url}: {e}")
+        time.sleep(espera)
+        espera += 5
     return None
 
-def obtener_saldo_eur():
+def cargar_json(nombre, defecto):
+    if os.path.exists(nombre):
+        try:
+            with open(nombre, 'r') as f:
+                return json.load(f)
+        except Exception:
+            return defecto
+    return defecto
+
+def guardar_json(nombre, datos):
+    try:
+        with open(nombre, 'w') as f:
+            json.dump(datos, f, indent=4)
+    except Exception as e:
+        print(f"Error guardando {nombre}: {e}")
+
+def cargar_cooldowns():
+    return cargar_json('cooldowns.json', {})
+
+def guardar_cooldowns(cooldowns):
+    guardar_json('cooldowns.json', cooldowns)
+
+def cargar_estado_diario():
+    hoy = hoy_madrid_str()
+    estado = cargar_json('estado_diario.json', {})
+    if estado.get('fecha') == hoy:
+        return estado
+    return {"fecha": hoy, "operaciones": 0, "sectores": []}
+
+def guardar_estado_diario(estado):
+    guardar_json('estado_diario.json', estado)
+
+def cargar_bargo_vistos():
+    return cargar_json('bargo_vistos.json', [])
+
+def guardar_bargo_vistos(vistos):
+    # Mantener los últimos 1000 registros
+    guardar_json('bargo_vistos.json', vistos[-1000:])
+
+def cargar_cache_sectores():
+    return cargar_json('sectores_cache.json', {})
+
+def guardar_cache_sectores(cache):
+    guardar_json('sectores_cache.json', cache)
+
+def mapear_industria_a_sector(industria):
+    if not industria:
+        return "OTROS"
+    ind = industria.lower()
+    if any(k in ind for k in ["semiconductor", "software", "technology", "hardware", "computer", "electronic", "communication", "media"]):
+        return "TECNOLOGIA"
+    if any(k in ind for k in ["bank", "financial", "insurance", "capital markets", "asset management", "credit"]):
+        return "FINANZAS"
+    if any(k in ind for k in ["biotech", "pharma", "health", "medical", "hospital", "life sciences"]):
+        return "SALUD"
+    if any(k in ind for k in ["oil", "gas", "energy", "coal", "petroleum", "renewable"]):
+        return "ENERGIA"
+    if any(k in ind for k in ["aerospace", "defense", "military", "weapon"]):
+        return "DEFENSA"
+    if any(k in ind for k in ["retail", "food", "beverage", "consumer", "apparel", "auto", "restaurant", "household", "personal"]):
+        return "CONSUMO"
+    if any(k in ind for k in ["utility", "utilities", "electric", "water"]):
+        return "UTILITIES"
+    if any(k in ind for k in ["industrial", "machinery", "transport", "construction", "engineering", "airline", "railroad", "logistics"]):
+        return "INDUSTRIAL"
+    return "OTROS"
+
+def obtener_sector(ticker):
+    cache = cargar_cache_sectores()
+    if ticker in cache and cache[ticker] and cache[ticker] != "OTROS":
+        return cache[ticker]
+
+    sector = SECTOR_MAP.get(ticker, "OTROS")
+
+    if sector == "OTROS" and finnhub_client:
+        try:
+            perfil = finnhub_client.company_profile2(symbol=ticker)
+            industria = perfil.get('finnhubIndustry', '') if isinstance(perfil, dict) else ''
+            sector_dinamico = mapear_industria_a_sector(industria)
+            if sector_dinamico != "OTROS":
+                sector = sector_dinamico
+                cache[ticker] = sector
+                guardar_cache_sectores(cache)
+        except Exception as e:
+            print(f"No se pudo obtener sector de {ticker} vía Finnhub: {e}")
+
+    return sector
+
+def obtener_datos_cuenta():
     resp = peticion_segura(f"{T212_BASE_URL}/equity/account/cash", auth_obj=t212_auth)
     if not resp:
         return None
     try:
-        return resp.json().get('free', 0)
-    except:
+        data = resp.json()
+        free = float(data.get('free', 0) or 0)
+        total = float(data.get('total', free) or free)
+        return {"free": free, "total": total, "raw": data}
+    except Exception as e:
+        print(f"Error interpretando saldo: {e}")
         return None
 
 def obtener_cambio_eur_usd():
     resp = peticion_segura("https://api.frankfurter.app/latest?from=EUR&to=USD")
-    return resp.json()['rates']['USD'] if resp else 1.08
+    if resp:
+        try:
+            return resp.json()['rates']['USD']
+        except Exception:
+            pass
+    return 1.08
 
-def cargar_cooldowns():
-    if os.path.exists('cooldowns.json'):
-        with open('cooldowns.json', 'r') as f:
-            return json.load(f)
-    return {}
-
-def guardar_cooldowns(cooldowns):
-    with open('cooldowns.json', 'w') as f:
-        json.dump(cooldowns, f, indent=4)
-
-def cargar_estado_diario():
-    hoy = datetime.now().strftime('%Y-%m-%d')
-    if os.path.exists('estado_diario.json'):
-        with open('estado_diario.json', 'r') as f:
-            estado = json.load(f)
-        if estado.get('fecha') == hoy:
-            return estado
-    return {"fecha": hoy, "operaciones": 0, "sectores": []}
-
-def guardar_estado_diario(estado):
-    with open('estado_diario.json', 'w') as f:
-        json.dump(estado, f, indent=4)
-
-def obtener_tickers_bloqueados():
+def obtener_cartera_y_ordenes():
     """
-    Devuelve el conjunto de tickers que NO se deben comprar:
-    - los que ya están en cartera (/equity/portfolio)
-    - los que tienen una orden de compra pendiente (/equity/orders con quantity > 0)
-    Si falla alguna consulta a T212, devuelve None para abortar (fail-closed).
+    Devuelve (bloqueados_set, posiciones_dict) o (None, None) si falla.
+    - bloqueados_set: tickers sin sufijo, en mayúsculas, que ya están en cartera o tienen orden de compra pendiente.
+    - posiciones_dict: {ticker_base: {"ticker_t212": ..., "quantity": ..., "currentPrice": ..., "averagePrice": ...}}
     """
     bloqueados = set()
+    posiciones_dict = {}
 
-    # 1) Posiciones abiertas
     resp_pos = peticion_segura(f"{T212_BASE_URL}/equity/portfolio", auth_obj=t212_auth)
     if not resp_pos:
         print("❌ No se pudo consultar /equity/portfolio. Abortando por seguridad.")
-        return None
+        return None, None
     try:
         for p in resp_pos.json():
-            t = p.get('ticker', '')
-            if t:
-                bloqueados.add(t.replace('_US_EQ', '').strip().upper())
+            t212 = (p.get('ticker') or '').strip()
+            if not t212:
+                continue
+            base = t212.replace('_US_EQ', '').strip().upper()
+            bloqueados.add(base)
+            posiciones_dict[base] = {
+                "ticker_t212": t212,
+                "quantity": float(p.get('quantity', 0) or 0),
+                "currentPrice": float(p.get('currentPrice', 0) or 0),
+                "averagePrice": float(p.get('averagePrice', p.get('currentPrice', 0)) or 0),
+            }
     except Exception as e:
-        print(f"❌ Error leyendo portfolio: {e}. Abortando por seguridad.")
-        return None
+        print(f"❌ Error leyendo portfolio: {e}. Abortando.")
+        return None, None
 
-    # 2) Órdenes pendientes (compras encoladas)
     resp_ord = peticion_segura(f"{T212_BASE_URL}/equity/orders", auth_obj=t212_auth)
     if not resp_ord:
         print("❌ No se pudo consultar /equity/orders. Abortando por seguridad.")
-        return None
+        return None, None
     try:
         for o in resp_ord.json():
             qty = o.get('quantity', 0) or 0
-            if qty > 0:  # orden de compra pendiente
-                t = o.get('ticker', '')
-                if t:
-                    bloqueados.add(t.replace('_US_EQ', '').strip().upper())
+            t212 = (o.get('ticker') or '').strip()
+            if qty > 0 and t212:  # orden de compra pendiente
+                base = t212.replace('_US_EQ', '').strip().upper()
+                bloqueados.add(base)
     except Exception as e:
-        print(f"❌ Error leyendo órdenes pendientes: {e}. Abortando por seguridad.")
-        return None
+        print(f"❌ Error leyendo órdenes pendientes: {e}. Abortando.")
+        return None, None
 
-    return bloqueados
+    return bloqueados, posiciones_dict
+
+def cancelar_stops_ticker(ticker_t212):
+    resp = peticion_segura(f"{T212_BASE_URL}/equity/orders", auth_obj=t212_auth)
+    if not resp:
+        return
+    try:
+        for o in resp.json():
+            if o.get('ticker') == ticker_t212 and o.get('type') == 'STOP':
+                oid = o.get('id')
+                if oid:
+                    peticion_segura(f"{T212_BASE_URL}/equity/orders/{oid}", auth_obj=t212_auth, metodo="DELETE")
+    except Exception as e:
+        print(f"Error cancelando stops de {ticker_t212}: {e}")
 
 def es_dia_de_bolsa_manana():
-    """
-    Comprueba si mañana es un día de cotización en la NYSE.
-    Usa el calendario oficial de la bolsa de Nueva York (sin lista de festivos manual).
-    """
     try:
         nyse = mcal.get_calendar('XNYS')
-        manana = (datetime.now() + timedelta(days=1)).strftime('%Y-%m-%d')
+        manana = (ahora_madrid() + timedelta(days=1)).strftime('%Y-%m-%d')
         dias_validos = nyse.valid_days(start_date=manana, end_date=manana)
         return len(dias_validos) > 0
     except Exception as e:
-        print(f"⚠️ Error comprobando calendario NYSE: {e}. Se asume que mañana NO se opera por seguridad.")
+        print(f"⚠️ Error comprobando calendario NYSE: {e}. No se operará por seguridad.")
         return False
-   
 
 def mercado_general_alcista():
     print("Comprobando el estado general del mercado (SPY)...")
-    req = StockBarsRequest(symbol_or_symbols="SPY", timeframe=TimeFrame.Day, start=datetime.now() - timedelta(days=365), feed='iex')
+    req = StockBarsRequest(
+        symbol_or_symbols="SPY",
+        timeframe=TimeFrame.Day,
+        start=ahora_madrid() - timedelta(days=365),
+        feed='iex'
+    )
     bars = alpaca_client.get_stock_bars(req)
     df = bars.df.reset_index(level=0, drop=True)
     df.ta.sma(length=200, append=True)
     u = df.iloc[-1]
+    spy_close = float(u['close'])
     if u['close'] > u['SMA_200']:
-        print("✅ Mercado general alcista. Podemos operar.")
-        return True
+        print(f"✅ Mercado general alcista (SPY {spy_close:.2f} > SMA200). Podemos operar.")
+        return True, spy_close
     else:
-        print("🚨 Mercado general en caída (SPY < SMA200). Abortando compras.")
-        return False
+        print(f"🚨 Mercado general en caída (SPY {spy_close:.2f} < SMA200). Abortando compras.")
+        return False, spy_close
 
-# --- 5. EJECUCIÓN PRINCIPAL ---
+def registrar_historial_equity(equity_eur, cash_eur, spy_close):
+    historial = cargar_json('historial_equity.json', [])
+    hoy = hoy_madrid_str()
+    entrada = {
+        "fecha": hoy,
+        "equity_eur": round(float(equity_eur), 2),
+        "cash_eur": round(float(cash_eur), 2),
+        "spy_close": round(float(spy_close), 2) if spy_close else None
+    }
+    # Si ya existe la fecha de hoy, actualizar; si no, añadir
+    actualizado = False
+    for i, h in enumerate(historial):
+        if h.get("fecha") == hoy:
+            historial[i] = entrada
+            actualizado = True
+            break
+    if not actualizado:
+        historial.append(entrada)
+    guardar_json('historial_equity.json', historial[-1000:])
+
+# --- 6. EJECUCIÓN PRINCIPAL ---
 if not es_dia_de_bolsa_manana():
-    print("⏳ Mañana es fin de semana o festivo. El bot no operará hoy.")
-    enviar_telegram("💤 <b>Bot inactivo</b>: Mañana es fin de semana o festivo en la bolsa.")
+    print("⏳ Mañana es fin de semana o festivo NYSE. El bot no operará hoy.")
+    enviar_telegram("💤 <b>Bot inactivo</b>: Mañana es fin de semana o festivo en la bolsa NYSE.")
     exit()
 
-if not mercado_general_alcista():
+alcista, spy_close = mercado_general_alcista()
+if not alcista:
     enviar_telegram("🚨 <b>Alerta Macro</b>: El mercado (SPY) está en tendencia bajista. No se comprará hoy.")
+    # Aun así registramos equity vs SPY
+    cuenta = obtener_datos_cuenta()
+    if cuenta:
+        registrar_historial_equity(cuenta['total'], cuenta['free'], spy_close)
     exit()
 
-# --- 6. DESCARGAR SEÑALES DE BARGO ---
+# --- 7. DESCARGAR SEÑALES DE BARGO ---
 print("Descargando señales reales del Congreso desde Bargo...")
 BARGO_BASE_URL = "https://www.bargo.ai/free-apis/congress/v1"
 headers_bargo = {"Authorization": f"Bearer {BARGO_API_KEY}"}
 params_bargo = {"limit": 50}
+
+bargo_vistos = cargar_bargo_vistos()
+vistos_set = set(bargo_vistos)
 
 señales_bargo = []
 try:
@@ -233,19 +386,49 @@ try:
     if respuesta.status_code == 200:
         datos = respuesta.json()
         lista_trades = datos.get('trades', [])
+        hoy_dt = ahora_madrid().date()
+
         for trade in lista_trades:
             ticker = (trade.get('ticker') or '').strip().upper()
             tipo_operacion = (trade.get('type') or '').lower()
+
             if not ticker or tipo_operacion not in ['purchase', 'sale']:
                 continue
+
+            # Filtro de antigüedad de la señal (si viene fecha)
+            fecha_trade_raw = (
+                trade.get('transaction_date') or
+                trade.get('transactionDate') or
+                trade.get('date') or
+                trade.get('filed_date') or
+                ''
+            )
+            fecha_trade_str = str(fecha_trade_raw)[:10] if fecha_trade_raw else ''
+            if fecha_trade_str:
+                try:
+                    fecha_dt = datetime.strptime(fecha_trade_str, '%Y-%m-%d').date()
+                    dias = (hoy_dt - fecha_dt).days
+                    if dias > DIAS_MAX_SEÑAL_BARGO:
+                        continue
+                except Exception:
+                    pass
+
+            # Deduplicar trades ya operados
+            trade_id = trade.get('id') or trade.get('trade_id') or f"{ticker}|{tipo_operacion}|{fecha_trade_str}|{trade.get('amount','')}"
+            trade_key = str(trade_id)
+            if trade_key in vistos_set:
+                continue
+
             direccion = 'BULLISH' if tipo_operacion == 'purchase' else 'BEARISH'
             señal_adaptada = {
                 'ticker': ticker,
                 'direction': direccion,
-                'master_score': trade.get('perf_pct', 0.0)
+                'master_score': trade.get('perf_pct', 0.0) or 0.0,
+                'trade_key': trade_key
             }
             señales_bargo.append(señal_adaptada)
-        print(f"Se han procesado {len(señales_bargo)} señales reales.")
+
+        print(f"Se han procesado {len(señales_bargo)} señales recientes y no vistas.")
     else:
         print(f"Error al conectar con Bargo: {respuesta.status_code} - {respuesta.text[:200]}")
 except Exception as e:
@@ -254,7 +437,7 @@ except Exception as e:
 
 señales_ordenadas = sorted(señales_bargo, key=lambda x: x.get('master_score', 0), reverse=True)
 
-# Eliminar tickers duplicados dentro del mismo lote
+# Eliminar tickers duplicados dentro del mismo lote (quedarse con el de mayor score)
 tickers_unicos = []
 tickers_vistos = set()
 for s in señales_ordenadas:
@@ -263,45 +446,101 @@ for s in señales_ordenadas:
         tickers_vistos.add(s['ticker'])
 señales_ordenadas = tickers_unicos
 
-# --- 7. BUCLE PRINCIPAL ---
-saldo_actual_eur = obtener_saldo_eur()
-if saldo_actual_eur is None:
+# --- 8. PREPARAR ESTADO ---
+cuenta = obtener_datos_cuenta()
+if cuenta is None:
     print("❌ No se pudo obtener el saldo de T212. Abortando.")
     enviar_telegram("❌ <b>Error</b>: No se pudo consultar el saldo en T212. Bot abortado.")
     exit(1)
 
+saldo_free_eur = cuenta['free']
+equity_total_eur = cuenta['total']
+
 cambio_usd = obtener_cambio_eur_usd()
 cooldowns = cargar_cooldowns()
 estado_diario = cargar_estado_diario()
-tickers_bloqueados = obtener_tickers_bloqueados()
+
+tickers_bloqueados, posiciones_dict = obtener_cartera_y_ordenes()
 if tickers_bloqueados is None:
     enviar_telegram("❌ <b>Error</b>: No se pudo consultar cartera/órdenes en T212. Bot abortado.")
     exit(1)
 
-print(f"Saldo disponible: {saldo_actual_eur:.2f} EUR | Cambio: {cambio_usd:.4f} USD")
+print(f"Saldo disponible: {saldo_free_eur:.2f} EUR | Equity total: {equity_total_eur:.2f} EUR | Cambio: {cambio_usd:.4f} USD")
 print(f"Tickers bloqueados (cartera + órdenes pendientes): {sorted(tickers_bloqueados)}")
 print(f"Estado diario: {estado_diario}\n")
 
+# --- 9. BUCLE PRINCIPAL ---
 for señal in señales_ordenadas:
+    ticker_base = señal['ticker']
+    direccion = señal['direction']
+    trade_key = señal.get('trade_key', '')
+    ticker_t212 = f"{ticker_base}_US_EQ"
+
+    # A) Si el activo ya está en cartera y llega señal BEARISH -> evaluar cierre anticipado
+    if ticker_base in posiciones_dict and direccion == 'BEARISH':
+        pos = posiciones_dict[ticker_base]
+        sentimiento = sentimiento_noticias(ticker_base)
+        print(f"--- {ticker_base} en cartera con señal BEARISH | Sentimiento: {sentimiento:.2f} ---")
+        if sentimiento <= UMBRAL_SENTIMIENTO_VENTA:
+            qty = pos['quantity']
+            print(f"📉 Señal bajista + sentimiento negativo. Cerrando {qty} acciones de {ticker_base}.")
+            orden_venta = {"ticker": ticker_t212, "quantity": -abs(qty)}
+            resp_venta = peticion_segura(
+                f"{T212_BASE_URL}/equity/orders/market",
+                auth_obj=t212_auth,
+                metodo="POST",
+                json_data=orden_venta
+            )
+            if resp_venta:
+                cancelar_stops_ticker(ticker_t212)
+                cooldowns[ticker_base] = hoy_madrid_str()
+                guardar_cooldowns(cooldowns)
+                enviar_telegram(
+                    f"🔴 <b>CIERRE POR SEÑAL BAJISTA</b>\n"
+                    f"Activo: {ticker_base}\n"
+                    f"Cantidad vendida: {qty}\n"
+                    f"Sentimiento: {sentimiento:.2f}\n"
+                    f"Cooldown de {DIAS_COOLDOWN} días activado."
+                )
+                # Eliminar de posiciones_dict y bloqueados para esta ejecución
+                del posiciones_dict[ticker_base]
+                tickers_bloqueados.discard(ticker_base)
+                if trade_key and trade_key not in vistos_set:
+                    bargo_vistos.append(trade_key)
+                    vistos_set.add(trade_key)
+                    guardar_bargo_vistos(bargo_vistos)
+            else:
+                print(f"No se pudo cerrar {ticker_base}.")
+        else:
+            print(f"Señal BEARISH pero sentimiento no es suficientemente negativo. No se vende.")
+        continue
+
+    # B) Si la señal no es BULLISH, ignorar para compras
+    if direccion != 'BULLISH':
+        continue
+
+    # C) Límite de operaciones diarias
     if estado_diario['operaciones'] >= MAX_OPERACIONES_DIA:
         print(f"🛑 Límite de {MAX_OPERACIONES_DIA} operaciones diarias alcanzado.")
         break
 
-    ticker_base = señal['ticker']
-    direccion = señal['direction']
-    ticker_t212 = f"{ticker_base}_US_EQ"
-
+    # D) Bloqueo por cartera / órdenes pendientes
     if ticker_base in tickers_bloqueados:
         print(f"⏸️ {ticker_base} ya está en cartera o tiene orden pendiente. Saltando.")
         continue
 
+    # E) Cooldown
     if ticker_base in cooldowns:
-        fecha_stop = datetime.strptime(cooldowns[ticker_base], '%Y-%m-%d')
-        if datetime.now() - fecha_stop < timedelta(days=DIAS_COOLDOWN):
-            print(f"⏳ {ticker_base} en cooldown hasta {(fecha_stop + timedelta(days=DIAS_COOLDOWN)).strftime('%Y-%m-%d')}. Saltando.")
-            continue
+        try:
+            fecha_stop = datetime.strptime(cooldowns[ticker_base], '%Y-%m-%d')
+            if ahora_madrid().replace(tzinfo=None) - fecha_stop < timedelta(days=DIAS_COOLDOWN):
+                print(f"⏳ {ticker_base} en cooldown hasta {(fecha_stop + timedelta(days=DIAS_COOLDOWN)).strftime('%Y-%m-%d')}. Saltando.")
+                continue
+        except Exception:
+            pass
 
-    sector_actual = SECTOR_MAP.get(ticker_base, "OTROS")
+    # F) Sector
+    sector_actual = obtener_sector(ticker_base)
     if sector_actual in estado_diario['sectores']:
         print(f"🏭 Sector {sector_actual} ya comprado hoy. Saltando {ticker_base}.")
         continue
@@ -312,13 +551,14 @@ for señal in señales_ordenadas:
     print(f"📰 Sentimiento de noticias: {sentimiento:.2f}")
 
     if sentimiento < -0.3:
-        print(f"🚫 Noticias muy negativas. Saltando compra.")
+        print("🚫 Noticias muy negativas. Saltando compra.")
         continue
 
+    # G) Análisis técnico
     req = StockBarsRequest(
         symbol_or_symbols=ticker_base,
         timeframe=TimeFrame.Day,
-        start=datetime.now() - timedelta(days=365),
+        start=ahora_madrid() - timedelta(days=365),
         feed='iex'
     )
 
@@ -333,6 +573,7 @@ for señal in señales_ordenadas:
         df.ta.macd(append=True)
         df.ta.adx(length=14, append=True)
         df.ta.atr(length=14, append=True)
+        df.ta.atr(length=22, append=True)
 
         u = df.iloc[-1]
         alcista = (
@@ -344,13 +585,21 @@ for señal in señales_ordenadas:
             (u['MACD_12_26_9'] > u['MACDs_12_26_9'])
         )
 
-        if direccion == 'BULLISH' and alcista:
-            print(f"✅ COINCIDENCIA ALCISTA.")
+        if alcista:
+            print("✅ COINCIDENCIA ALCISTA.")
 
-            distancia_stop_usd = u['ATRr_14'] * 2.0
-            riesgo_eur = saldo_actual_eur * RIESGO_POR_OPERACION
+            # Estimar el mismo stop Chandelier que usará el guardián
+            maximo_22 = float(df['high'].rolling(window=22).max().iloc[-1])
+            atr_22 = float(u['ATRr_22'])
+            stop_estimado = maximo_22 - (atr_22 * 3.0)
+            stop_estimado = min(stop_estimado, float(u['close']) * 0.98)
+            distancia_stop_usd = float(u['close']) - stop_estimado
+            if distancia_stop_usd <= 0:
+                distancia_stop_usd = float(u['ATRr_14']) * 2.0
+
+            riesgo_eur = saldo_free_eur * RIESGO_POR_OPERACION
             cantidad_por_riesgo = (riesgo_eur * cambio_usd) / distancia_stop_usd
-            cantidad_maxima = ((saldo_actual_eur * MAX_INVERSION_POR_OPERACION) * cambio_usd) / u['close']
+            cantidad_maxima = ((saldo_free_eur * MAX_INVERSION_POR_OPERACION) * cambio_usd) / float(u['close'])
             cantidad_a_comprar = round(min(cantidad_por_riesgo, cantidad_maxima), 4)
 
             if cantidad_a_comprar <= 0:
@@ -371,27 +620,39 @@ for señal in señales_ordenadas:
                     f"Activo: {ticker_base}\n"
                     f"Sector: {sector_actual}\n"
                     f"Cantidad: {cantidad_a_comprar}\n"
-                    f"Riesgo asumido: {riesgo_eur:.2f} EUR\n"
+                    f"Riesgo estimado: {riesgo_eur:.2f} EUR\n"
                     f"📰 Sentimiento: {sentimiento:.2f}\n"
                     f"<i>Si el mercado está cerrado, se ejecutará en la próxima apertura.</i>"
                 )
 
-                # Estado diario
                 estado_diario['operaciones'] += 1
                 estado_diario['sectores'].append(sector_actual)
                 guardar_estado_diario(estado_diario)
 
-                # Cooldown tras compra
-                cooldowns[ticker_base] = datetime.now().strftime('%Y-%m-%d')
+                cooldowns[ticker_base] = hoy_madrid_str()
                 guardar_cooldowns(cooldowns)
 
-                # Bloquear en esta ejecución
+                if trade_key and trade_key not in vistos_set:
+                    bargo_vistos.append(trade_key)
+                    vistos_set.add(trade_key)
+                    guardar_bargo_vistos(bargo_vistos)
+
                 tickers_bloqueados.add(ticker_base)
-                saldo_actual_eur -= (cantidad_a_comprar * u['close'] / cambio_usd)
+                saldo_free_eur -= (cantidad_a_comprar * float(u['close']) / cambio_usd)
             else:
                 print(f"Error al comprar {ticker_base} tras varios intentos.")
         else:
-            print(f"❌ Sin coincidencia técnica. No se opera.")
+            print("❌ Sin coincidencia técnica. No se opera.")
     except Exception as e:
         print(f"Error analizando {ticker_base}: {e}")
     print("-" * 50)
+
+# --- 10. REGISTRAR EQUITY VS SPY ---
+try:
+    # Refrescar equity total estimado (o consultar de nuevo)
+    cuenta_final = obtener_datos_cuenta()
+    if cuenta_final:
+        registrar_historial_equity(cuenta_final['total'], cuenta_final['free'], spy_close)
+        print(f"📊 Historial actualizado: Equity {cuenta_final['total']:.2f} EUR | SPY {spy_close:.2f}")
+except Exception as e:
+    print(f"Error registrando historial de equity: {e}")
