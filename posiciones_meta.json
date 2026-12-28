@@ -1,1 +1,7 @@
-{}
+{
+    "AVGO_US_EQ": {
+        "fecha_entrada": "2026-12-28",
+        "precio_entrada": 399.79850746,
+        "beneficio_parcial_tomado": false
+    }
+}
