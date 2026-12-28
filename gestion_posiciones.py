@@ -6,9 +6,11 @@ from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 import json
 import os
 import time
+import pandas_market_calendars as mcal
 
 # --- LEER CLAVES DESDE GITHUB SECRETS ---
 ALPACA_KEY = os.environ.get("ALPACA_KEY")
@@ -40,6 +42,30 @@ MULTIPLICADOR_ATR = 3.0
 DIAS_SALIDA_POR_TIEMPO = 15
 BENEFICIO_PARCIAL = 0.10
 
+TZ_MADRID = ZoneInfo("Europe/Madrid")
+TZ_NY = ZoneInfo("America/New_York")
+
+def ahora_madrid():
+    return datetime.now(TZ_MADRID)
+
+def hoy_madrid_str():
+    return ahora_madrid().strftime('%Y-%m-%d')
+
+def mercado_abierto_nyse():
+    try:
+        ahora_ny = datetime.now(TZ_NY)
+        if ahora_ny.weekday() >= 5:
+            return False
+        nyse = mcal.get_calendar('XNYS')
+        hoy_ny = ahora_ny.strftime('%Y-%m-%d')
+        if len(nyse.valid_days(start_date=hoy_ny, end_date=hoy_ny)) == 0:
+            return False
+        hora_decimal = ahora_ny.hour + ahora_ny.minute / 60.0
+        return 9.5 <= hora_decimal < 16.0
+    except Exception as e:
+        print(f"⚠️ Error comprobando horario NYSE: {e}. Se asume cerrado.")
+        return False
+
 # --- FUNCIONES AUXILIARES ---
 def enviar_telegram(mensaje):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
@@ -50,62 +76,82 @@ def enviar_telegram(mensaje):
         print(f"Error enviando Telegram: {e}")
 
 def peticion_t212(url, metodo="GET", json_data=None):
-    """Petición con reintentos y timeout para Trading 212."""
+    espera = 3
     for intento in range(3):
         try:
             if metodo == "GET":
-                resp = requests.get(url, auth=auth, timeout=10)
+                resp = requests.get(url, auth=auth, timeout=12)
             elif metodo == "POST":
-                resp = requests.post(url, json=json_data, auth=auth, timeout=10)
+                resp = requests.post(url, json=json_data, auth=auth, timeout=12)
             elif metodo == "DELETE":
-                resp = requests.delete(url, auth=auth, timeout=10)
+                resp = requests.delete(url, auth=auth, timeout=12)
             else:
                 return None
+
             if resp.status_code in [200, 201, 204]:
                 return resp
+
+            wait = espera
+            if resp.status_code == 429:
+                try:
+                    data = resp.json()
+                    wait = int(data.get("retryAfterSeconds", espera))
+                except Exception:
+                    wait = espera
+                wait = min(max(wait, 3), 30)
+
             print(f"HTTP {resp.status_code} en {metodo} {url}: {resp.text[:200]}")
         except Exception as e:
             print(f"Error de red en {metodo} {url}: {e}")
-        time.sleep(3)
+        time.sleep(espera)
+        espera += 5
     return None
 
+def cargar_json(nombre, defecto):
+    if os.path.exists(nombre):
+        try:
+            with open(nombre, 'r') as f:
+                return json.load(f)
+        except Exception:
+            return defecto
+    return defecto
+
+def guardar_json(nombre, datos):
+    try:
+        with open(nombre, 'w') as f:
+            json.dump(datos, f, indent=4)
+    except Exception as e:
+        print(f"Error guardando {nombre}: {e}")
+
 def cargar_meta():
-    if os.path.exists('posiciones_meta.json'):
-        with open('posiciones_meta.json', 'r') as f:
-            return json.load(f)
-    return {}
+    return cargar_json('posiciones_meta.json', {})
 
 def guardar_meta(meta):
-    with open('posiciones_meta.json', 'w') as f:
-        json.dump(meta, f, indent=4)
+    guardar_json('posiciones_meta.json', meta)
 
 def cargar_cooldowns():
-    if os.path.exists('cooldowns.json'):
-        with open('cooldowns.json', 'r') as f:
-            return json.load(f)
-    return {}
+    return cargar_json('cooldowns.json', {})
 
 def guardar_en_cooldown(ticker):
     cooldowns = cargar_cooldowns()
-    cooldowns[ticker] = datetime.now().strftime('%Y-%m-%d')
-    with open('cooldowns.json', 'w') as f:
-        json.dump(cooldowns, f, indent=4)
+    cooldowns[ticker] = hoy_madrid_str()
+    guardar_json('cooldowns.json', cooldowns)
 
 def obtener_posiciones():
     resp = peticion_t212(f"{T212_BASE_URL}/equity/portfolio")
     if resp:
         try:
             return resp.json()
-        except:
+        except Exception:
             return []
-    return None  # None indica fallo de conexión
+    return None
 
 def obtener_ordenes_stop(ticker_t212):
     resp = peticion_t212(f"{T212_BASE_URL}/equity/orders")
     if resp:
         try:
             return [o for o in resp.json() if o.get('ticker') == ticker_t212 and o.get('type') == 'STOP']
-        except:
+        except Exception:
             return []
     return []
 
@@ -117,7 +163,7 @@ def colocar_stop(ticker_t212, precio_stop, cantidad):
     orden = {
         "ticker": ticker_t212,
         "quantity": -abs(cantidad),
-        "stopPrice": precio_stop,
+        "stopPrice": round(float(precio_stop), 2),
         "timeValidity": "GOOD_TILL_CANCEL"
     }
     resp = peticion_t212(f"{T212_BASE_URL}/equity/orders/stop", metodo="POST", json_data=orden)
@@ -134,10 +180,10 @@ def comprobar_stops_disparados():
         return
     try:
         items = resp.json().get('items', [])
-    except:
+    except Exception:
         return
 
-    hoy = datetime.now().strftime('%Y-%m-%d')
+    hoy = hoy_madrid_str()
     cooldowns = cargar_cooldowns()
 
     for item in items:
@@ -148,7 +194,6 @@ def comprobar_stops_disparados():
                 ticker = orden.get('ticker', '').replace('_US_EQ', '').strip().upper()
                 if not ticker:
                     continue
-                # Evitar notificar dos veces el mismo día
                 if cooldowns.get(ticker) == hoy:
                     continue
                 guardar_en_cooldown(ticker)
@@ -160,7 +205,7 @@ def comprobar_stops_disparados():
 
 # --- LÓGICA PRINCIPAL DEL GUARDIÁN ---
 def ejecutar_guardian():
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] Iniciando revisión...")
+    print(f"[{ahora_madrid().strftime('%H:%M:%S')}] Iniciando revisión...")
     comprobar_stops_disparados()
 
     posiciones = obtener_posiciones()
@@ -170,36 +215,45 @@ def ejecutar_guardian():
 
     meta = cargar_meta()
 
-    # Limpiar posiciones que ya no existen
     tickers_actuales = [p.get('ticker') for p in posiciones if p.get('ticker')]
     for t in list(meta.keys()):
         if t not in tickers_actuales:
             del meta[t]
     guardar_meta(meta)
 
+    abierto = mercado_abierto_nyse()
+
     for posicion in posiciones:
         ticker_t212 = posicion.get('ticker')
         if not ticker_t212:
             continue
-        cantidad = float(posicion.get('quantity', 0))
+        cantidad = float(posicion.get('quantity', 0) or 0)
         if cantidad <= 0:
             continue
 
-        precio_actual = float(posicion.get('currentPrice', 0))
-        precio_medio = float(posicion.get('averagePrice', precio_actual))
+        precio_actual = float(posicion.get('currentPrice', 0) or 0)
+        precio_medio = float(posicion.get('averagePrice', precio_actual) or precio_actual)
         ticker_alpaca = ticker_t212.replace('_US_EQ', '').strip().upper()
 
         if ticker_t212 not in meta:
             meta[ticker_t212] = {
-                "fecha_entrada": datetime.now().strftime('%Y-%m-%d'),
+                "fecha_entrada": hoy_madrid_str(),
                 "precio_entrada": precio_medio,
                 "beneficio_parcial_tomado": False
             }
             guardar_meta(meta)
 
         info_meta = meta[ticker_t212]
-        dias_abiertos = (datetime.now() - datetime.strptime(info_meta['fecha_entrada'], '%Y-%m-%d')).days
+        try:
+            dias_abiertos = (ahora_madrid().replace(tzinfo=None) - datetime.strptime(info_meta['fecha_entrada'], '%Y-%m-%d')).days
+        except Exception:
+            dias_abiertos = 0
         beneficio_pct = (precio_actual - precio_medio) / precio_medio if precio_medio > 0 else 0
+
+        # Si el mercado está cerrado, no vendemos ni tocamos stops
+        if not abierto:
+            print(f"⏸️ Mercado cerrado. No se modifica la posición {ticker_alpaca}.")
+            continue
 
         # 1) Salida por tiempo
         if dias_abiertos >= DIAS_SALIDA_POR_TIEMPO and beneficio_pct < 0.01:
@@ -236,7 +290,7 @@ def ejecutar_guardian():
             req = StockBarsRequest(
                 symbol_or_symbols=ticker_alpaca,
                 timeframe=TimeFrame.Day,
-                start=datetime.now() - timedelta(days=60),
+                start=ahora_madrid() - timedelta(days=60),
                 feed='iex'
             )
             bars = alpaca_client.get_stock_bars(req)
@@ -249,6 +303,17 @@ def ejecutar_guardian():
             maximo_reciente = float(df['high'].rolling(window=PERIODOS_CHANDELIER).max().iloc[-1])
 
             nuevo_stop = round(maximo_reciente - (atr_actual * MULTIPLICADOR_ATR), 2)
+
+            # Si ya se tomó beneficio parcial, asegurar al menos break-even
+            if info_meta.get('beneficio_parcial_tomado', False) and precio_medio > 0:
+                break_even = round(precio_medio * 1.001, 2)
+                nuevo_stop = max(nuevo_stop, break_even)
+
+            # Nunca por encima del 98% del precio actual
+            tope_actual = round(precio_actual * 0.98, 2)
+            if nuevo_stop > tope_actual:
+                nuevo_stop = tope_actual
+
             if nuevo_stop <= 0:
                 continue
 
@@ -256,27 +321,39 @@ def ejecutar_guardian():
 
             if not ordenes_actuales:
                 if colocar_stop(ticker_t212, nuevo_stop, cantidad):
-                    print(f"Stop colocado para {ticker_alpaca}: {nuevo_stop} ({cantidad} acc.)")
+                    print(f"Stop inicial colocado para {ticker_alpaca}: {nuevo_stop} ({cantidad} acc.)")
+                    enviar_telegram(
+                        f"🛡️ <b>STOP INICIAL COLOCADO</b>\n"
+                        f"Activo: {ticker_alpaca}\n"
+                        f"Stop: {nuevo_stop} USD\n"
+                        f"Cantidad: {cantidad} acc."
+                    )
             else:
+                necesita_actualizar = False
                 for orden in ordenes_actuales:
                     try:
-                        orden_stop = float(orden.get('stopPrice', 0))
-                        orden_qty = abs(float(orden.get('quantity', 0)))
-                    except:
+                        orden_stop = float(orden.get('stopPrice', 0) or 0)
+                        orden_qty = abs(float(orden.get('quantity', 0) or 0))
+                    except Exception:
                         orden_stop = 0
                         orden_qty = 0
 
-                    # Actualizar si sube el stop O si cambia la cantidad
-                    if nuevo_stop > orden_stop or abs(orden_qty - cantidad) > 1e-4:
-                        if cancelar_orden(orden['id']):
-                            if colocar_stop(ticker_t212, nuevo_stop, cantidad):
-                                enviar_telegram(
-                                    f"🛡️ <b>STOP ACTUALIZADO</b>\n"
-                                    f"Activo: {ticker_alpaca}\n"
-                                    f"Nuevo Stop: {nuevo_stop} USD\n"
-                                    f"Cantidad protegida: {cantidad} acc."
-                                )
+                    if (nuevo_stop > orden_stop + 0.01) or (abs(orden_qty - cantidad) > 1e-4) or len(ordenes_actuales) > 1:
+                        necesita_actualizar = True
                         break
+
+                if necesita_actualizar:
+                    # Cancelar todas las órdenes STOP existentes de este ticker
+                    for orden in ordenes_actuales:
+                        cancelar_orden(orden['id'])
+                    if colocar_stop(ticker_t212, nuevo_stop, cantidad):
+                        print(f"Stop actualizado para {ticker_alpaca}: {nuevo_stop} ({cantidad} acc.)")
+                        enviar_telegram(
+                            f"🛡️ <b>STOP ACTUALIZADO</b>\n"
+                            f"Activo: {ticker_alpaca}\n"
+                            f"Nuevo Stop: {nuevo_stop} USD\n"
+                            f"Cantidad protegida: {cantidad} acc."
+                        )
         except Exception as e:
             print(f"Error en Chandelier para {ticker_t212}: {e}")
 
