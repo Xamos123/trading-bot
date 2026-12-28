@@ -567,10 +567,7 @@ for señal in señales_ordenadas:
         print("🚫 Noticias muy negativas. Saltando compra.")
         continue
 
-    # NUEVO: filtro de earnings próximos
-    if tiene_earnings_proximos(ticker_base):
-        print(f"🚫 {ticker_base} presenta resultados en los próximos {DIAS_ANTES_EARNINGS} días. Saltando compra.")
-        continue
+   
 
     req = StockBarsRequest(
         symbol_or_symbols=ticker_base,
@@ -632,6 +629,11 @@ for señal in señales_ordenadas:
 
         if alcista:
             print("✅ COINCIDENCIA ALCISTA.")
+
+             # NUEVO: filtro de earnings próximos
+    if tiene_earnings_proximos(ticker_base):
+        print(f"🚫 {ticker_base} presenta resultados en los próximos {DIAS_ANTES_EARNINGS} días. Saltando compra.")
+        continue
 
             maximo_22 = float(df['high'].rolling(window=22).max().iloc[-1])
             atr_22 = float(u['ATRr_22'])
