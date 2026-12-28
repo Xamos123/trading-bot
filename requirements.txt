@@ -5,3 +5,4 @@ pandas-ta-classic==0.9.0
 requests==2.34.2
 finnhub-python==2.4.30
 vaderSentiment==3.3.2
+pandas-market-calendars==4.4.2
