@@ -45,7 +45,7 @@ RIESGO_POR_OPERACION = 0.03
 MAX_INVERSION_POR_OPERACION = 0.10
 MAX_OPERACIONES_DIA = 2
 DIAS_COOLDOWN = 3
-DIAS_MAX_SEÑAL_BARGO = 10
+DIAS_MAX_SEÑAL_BARGO = 45
 UMBRAL_SENTIMIENTO_VENTA = -0.20
 
 TZ_MADRID = ZoneInfo("Europe/Madrid")
@@ -649,10 +649,7 @@ for señal in señales_ordenadas:
 
 # --- 10. REGISTRAR EQUITY VS SPY ---
 try:
-    # Refrescar equity total estimado (o consultar de nuevo)
-    cuenta_final = obtener_datos_cuenta()
-    if cuenta_final:
-        registrar_historial_equity(cuenta_final['total'], cuenta_final['free'], spy_close)
-        print(f"📊 Historial actualizado: Equity {cuenta_final['total']:.2f} EUR | SPY {spy_close:.2f}")
+    registrar_historial_equity(equity_total_eur, saldo_free_eur, spy_close)
+    print(f"📊 Historial actualizado: Equity {equity_total_eur:.2f} EUR | SPY {spy_close:.2f}")
 except Exception as e:
     print(f"Error registrando historial de equity: {e}")
