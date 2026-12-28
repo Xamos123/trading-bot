@@ -10,6 +10,7 @@ import json
 import os
 import time
 import finnhub
+import pandas_market_calendars as mcal
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
 
@@ -177,13 +178,19 @@ def obtener_tickers_bloqueados():
     return bloqueados
 
 def es_dia_de_bolsa_manana():
-    manana = datetime.now() + timedelta(days=1)
-    if manana.weekday() >= 5:
+    """
+    Comprueba si mañana es un día de cotización en la NYSE.
+    Usa el calendario oficial de la bolsa de Nueva York (sin lista de festivos manual).
+    """
+    try:
+        nyse = mcal.get_calendar('XNYS')
+        manana = (datetime.now() + timedelta(days=1)).strftime('%Y-%m-%d')
+        dias_validos = nyse.valid_days(start_date=manana, end_date=manana)
+        return len(dias_validos) > 0
+    except Exception as e:
+        print(f"⚠️ Error comprobando calendario NYSE: {e}. Se asume que mañana NO se opera por seguridad.")
         return False
-    festivos = ["2026-12-25", "2027-01-01", "2027-01-18", "2027-02-15"]
-    if manana.strftime('%Y-%m-%d') in festivos:
-        return False
-    return True
+   
 
 def mercado_general_alcista():
     print("Comprobando el estado general del mercado (SPY)...")
