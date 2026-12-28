@@ -1,11 +1,8 @@
 name: Bot de Trading en la Nube
 
 on:
-  # Desactivamos el reloj interno de GitHub (causante de los retrasos)
-  # schedule:
-  #   - cron: '35,50 14-20 * * 1-5'
-  #   - cron: '5 21 * * 1-5'
-  
+  # El disparo automático se hace desde cron-job.org mediante workflow_dispatch.
+  # El schedule interno de GitHub queda desactivado porque es poco fiable (retrasos de horas).
   workflow_dispatch:
     inputs:
       script:
@@ -17,24 +14,58 @@ on:
           - guardian
           - maestro
 
+# Evita que dos ejecuciones se solapen y pisen los JSON de estado.
+# Si llega una nueva mientras hay otra corriendo, se queda en cola (no se cancela).
+concurrency:
+  group: trading-system
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
 jobs:
   ejecutar-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+
     steps:
       - name: Descargar código
         uses: actions/checkout@v4
-      
+
       - name: Configurar Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          
+          cache: 'pip'
+
       - name: Instalar dependencias
-        run: pip install -r requirements.txt
-      
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Comprobar imports críticos
+        run: |
+          python -c "import alpaca, pandas, pandas_ta_classic, requests, finnhub, vaderSentiment; print('Imports OK')"
+
+      - name: Preflight de secrets
+        env:
+          ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
+          ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
+          T212_KEY: ${{ secrets.T212_KEY }}
+          T212_SECRET: ${{ secrets.T212_SECRET }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FINNHUB_KEY: ${{ secrets.FINNHUB_KEY }}
+          BARGO_API_KEY: ${{ secrets.BARGO_API_KEY }}
+        run: |
+          python - <<'PY'
+          import os, sys
+          req = ["ALPACA_KEY","ALPACA_SECRET","T212_KEY","T212_SECRET",
+                 "TELEGRAM_TOKEN","TELEGRAM_CHAT_ID","FINNHUB_KEY","BARGO_API_KEY"]
+          missing = [k for k in req if not os.environ.get(k)]
+          if missing:
+              sys.exit(f"❌ Faltan secrets: {missing}")
+          print("✅ Preflight OK: todos los secrets existen")
+          PY
+
       - name: Ejecutar Guardián
         if: ${{ github.event.inputs.script == 'guardian' }}
         env:
@@ -45,7 +76,7 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python gestion_posiciones.py
-        
+
       - name: Ejecutar Bot Maestro
         if: ${{ github.event.inputs.script == 'maestro' }}
         env:
@@ -63,6 +94,28 @@ jobs:
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add *.json || true
-          git commit -m "Actualizar estado del bot [skip ci]" || true
-          git push || true
+
+          # Añadir solo los archivos de estado que existan
+          for f in cooldowns.json posiciones_meta.json estado_diario.json; do
+            if [ -f "$f" ]; then
+              git add "$f"
+            fi
+          done
+
+          if git diff --cached --quiet; then
+            echo "ℹ️ Sin cambios en los archivos de estado"
+          else
+            git commit -m "Actualizar estado del bot [skip ci]"
+            git pull --rebase --autostash origin ${{ github.ref_name }} || true
+            git push origin HEAD:${{ github.ref_name }}
+          fi
+
+      - name: Alerta de fallo
+        if: failure()
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" \
+            -d "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=❌ Workflow de trading falló. Revisa GitHub Actions."
