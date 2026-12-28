@@ -48,6 +48,14 @@ DIAS_COOLDOWN = 3
 DIAS_MAX_SEÑAL_BARGO = 45
 UMBRAL_SENTIMIENTO_VENTA = -0.20
 
+# Nuevos filtros extra
+DIAS_ANTES_EARNINGS = 3
+ATR_MIN_PCT = 0.01
+ATR_MAX_PCT = 0.07
+MAX_EXTENSION_SMA20 = 1.10
+MIN_VELAS_REQUERIDAS = 200
+MAX_DIAS_VELA_ANTIGUA = 5
+
 TZ_MADRID = ZoneInfo("Europe/Madrid")
 TZ_NY = ZoneInfo("America/New_York")
 
@@ -56,11 +64,15 @@ analyzer = SentimentIntensityAnalyzer()
 
 SECTOR_MAP = {
     "AAPL": "TECNOLOGIA", "MSFT": "TECNOLOGIA", "GOOGL": "TECNOLOGIA", "NVDA": "TECNOLOGIA", "TSLA": "TECNOLOGIA",
-    "BAC": "FINANZAS", "JPM": "FINANZAS", "WFC": "FINANZAS", "C": "FINANZAS", "GS": "FINANZAS",
+    "DELL": "TECNOLOGIA", "AMD": "TECNOLOGIA", "QCOM": "TECNOLOGIA", "AMAT": "TECNOLOGIA",
+    "BAC": "FINANZAS", "JPM": "FINANZAS", "WFC": "FINANZAS", "C": "FINANZAS", "GS": "FINANZAS", "AXP": "FINANZAS",
     "JNJ": "SALUD", "PFE": "SALUD", "UNH": "SALUD", "MRNA": "SALUD",
-    "XOM": "ENERGIA", "CVX": "ENERGIA",
+    "XOM": "ENERGIA", "CVX": "ENERGIA", "BKR": "ENERGIA",
     "LMT": "DEFENSA", "RTX": "DEFENSA", "GD": "DEFENSA",
-    "AMZN": "CONSUMO", "WMT": "CONSUMO", "TGT": "CONSUMO"
+    "AMZN": "CONSUMO", "WMT": "CONSUMO", "TGT": "CONSUMO", "DECK": "CONSUMO", "BKNG": "CONSUMO",
+    "GEV": "UTILITIES", "VRT": "UTILITIES", "AEE": "UTILITIES", "AEIS": "UTILITIES",
+    "CAT": "INDUSTRIAL",
+    "ALB": "MATERIALES"
 }
 
 # --- 3. CONEXIONES ---
@@ -98,6 +110,22 @@ def sentimiento_noticias(ticker):
     except Exception:
         return 0.0
 
+def tiene_earnings_proximos(ticker):
+    """Devuelve True si el activo presenta resultados en los próximos DIAS_ANTES_EARNINGS días."""
+    if not finnhub_client:
+        return False
+    try:
+        desde = hoy_madrid_str()
+        hasta = (ahora_madrid() + timedelta(days=DIAS_ANTES_EARNINGS)).strftime('%Y-%m-%d')
+        cal = finnhub_client.earnings_calendar(_from=desde, to=hasta, symbol=ticker)
+        if isinstance(cal, dict):
+            eventos = cal.get('earningsCalendar', []) or []
+            return len(eventos) > 0
+        return False
+    except Exception as e:
+        print(f"⚠️ No se pudo comprobar earnings de {ticker}: {e}")
+        return False
+
 def peticion_segura(url, auth_obj=None, metodo="GET", json_data=None, headers=None):
     espera = 3
     for intento in range(3):
@@ -114,7 +142,6 @@ def peticion_segura(url, auth_obj=None, metodo="GET", json_data=None, headers=No
             if resp.status_code in [200, 201, 204]:
                 return resp
 
-            # Si T212 pide esperar (429), respetar retryAfterSeconds si viene en JSON o header
             wait = espera
             if resp.status_code == 429:
                 try:
@@ -167,7 +194,6 @@ def cargar_bargo_vistos():
     return cargar_json('bargo_vistos.json', [])
 
 def guardar_bargo_vistos(vistos):
-    # Mantener los últimos 1000 registros
     guardar_json('bargo_vistos.json', vistos[-1000:])
 
 def cargar_cache_sectores():
@@ -180,6 +206,7 @@ def mapear_industria_a_sector(industria):
     if not industria:
         return "OTROS"
     ind = industria.lower()
+
     if any(k in ind for k in ["semiconductor", "software", "technology", "hardware", "computer", "electronic", "communication", "media"]):
         return "TECNOLOGIA"
     if any(k in ind for k in ["bank", "financial", "insurance", "capital markets", "asset management", "credit"]):
@@ -190,6 +217,8 @@ def mapear_industria_a_sector(industria):
         return "ENERGIA"
     if any(k in ind for k in ["aerospace", "defense", "military", "weapon"]):
         return "DEFENSA"
+    if any(k in ind for k in ["chemical", "mining", "metals", "aluminum", "steel", "gold", "silver", "copper", "materials", "paper", "packaging"]):
+        return "MATERIALES"
     if any(k in ind for k in ["retail", "food", "beverage", "consumer", "apparel", "auto", "restaurant", "household", "personal"]):
         return "CONSUMO"
     if any(k in ind for k in ["utility", "utilities", "electric", "water"]):
@@ -242,11 +271,6 @@ def obtener_cambio_eur_usd():
     return 1.08
 
 def obtener_cartera_y_ordenes():
-    """
-    Devuelve (bloqueados_set, posiciones_dict) o (None, None) si falla.
-    - bloqueados_set: tickers sin sufijo, en mayúsculas, que ya están en cartera o tienen orden de compra pendiente.
-    - posiciones_dict: {ticker_base: {"ticker_t212": ..., "quantity": ..., "currentPrice": ..., "averagePrice": ...}}
-    """
     bloqueados = set()
     posiciones_dict = {}
 
@@ -279,7 +303,7 @@ def obtener_cartera_y_ordenes():
         for o in resp_ord.json():
             qty = o.get('quantity', 0) or 0
             t212 = (o.get('ticker') or '').strip()
-            if qty > 0 and t212:  # orden de compra pendiente
+            if qty > 0 and t212:
                 base = t212.replace('_US_EQ', '').strip().upper()
                 bloqueados.add(base)
     except Exception as e:
@@ -340,7 +364,6 @@ def registrar_historial_equity(equity_eur, cash_eur, spy_close):
         "cash_eur": round(float(cash_eur), 2),
         "spy_close": round(float(spy_close), 2) if spy_close else None
     }
-    # Si ya existe la fecha de hoy, actualizar; si no, añadir
     actualizado = False
     for i, h in enumerate(historial):
         if h.get("fecha") == hoy:
@@ -360,7 +383,6 @@ if not es_dia_de_bolsa_manana():
 alcista, spy_close = mercado_general_alcista()
 if not alcista:
     enviar_telegram("🚨 <b>Alerta Macro</b>: El mercado (SPY) está en tendencia bajista. No se comprará hoy.")
-    # Aun así registramos equity vs SPY
     cuenta = obtener_datos_cuenta()
     if cuenta:
         registrar_historial_equity(cuenta['total'], cuenta['free'], spy_close)
@@ -395,7 +417,6 @@ try:
             if not ticker or tipo_operacion not in ['purchase', 'sale']:
                 continue
 
-            # Filtro de antigüedad de la señal (si viene fecha)
             fecha_trade_raw = (
                 trade.get('transaction_date') or
                 trade.get('transactionDate') or
@@ -413,7 +434,6 @@ try:
                 except Exception:
                     pass
 
-            # Deduplicar trades ya operados
             trade_id = trade.get('id') or trade.get('trade_id') or f"{ticker}|{tipo_operacion}|{fecha_trade_str}|{trade.get('amount','')}"
             trade_key = str(trade_id)
             if trade_key in vistos_set:
@@ -437,7 +457,6 @@ except Exception as e:
 
 señales_ordenadas = sorted(señales_bargo, key=lambda x: x.get('master_score', 0), reverse=True)
 
-# Eliminar tickers duplicados dentro del mismo lote (quedarse con el de mayor score)
 tickers_unicos = []
 tickers_vistos = set()
 for s in señales_ordenadas:
@@ -476,7 +495,7 @@ for señal in señales_ordenadas:
     trade_key = señal.get('trade_key', '')
     ticker_t212 = f"{ticker_base}_US_EQ"
 
-    # A) Si el activo ya está en cartera y llega señal BEARISH -> evaluar cierre anticipado
+    # A) Cierre anticipado si está en cartera y llega BEARISH
     if ticker_base in posiciones_dict and direccion == 'BEARISH':
         pos = posiciones_dict[ticker_base]
         sentimiento = sentimiento_noticias(ticker_base)
@@ -502,7 +521,6 @@ for señal in señales_ordenadas:
                     f"Sentimiento: {sentimiento:.2f}\n"
                     f"Cooldown de {DIAS_COOLDOWN} días activado."
                 )
-                # Eliminar de posiciones_dict y bloqueados para esta ejecución
                 del posiciones_dict[ticker_base]
                 tickers_bloqueados.discard(ticker_base)
                 if trade_key and trade_key not in vistos_set:
@@ -512,24 +530,20 @@ for señal in señales_ordenadas:
             else:
                 print(f"No se pudo cerrar {ticker_base}.")
         else:
-            print(f"Señal BEARISH pero sentimiento no es suficientemente negativo. No se vende.")
+            print("Señal BEARISH pero sentimiento no es suficientemente negativo. No se vende.")
         continue
 
-    # B) Si la señal no es BULLISH, ignorar para compras
     if direccion != 'BULLISH':
         continue
 
-    # C) Límite de operaciones diarias
     if estado_diario['operaciones'] >= MAX_OPERACIONES_DIA:
         print(f"🛑 Límite de {MAX_OPERACIONES_DIA} operaciones diarias alcanzado.")
         break
 
-    # D) Bloqueo por cartera / órdenes pendientes
     if ticker_base in tickers_bloqueados:
         print(f"⏸️ {ticker_base} ya está en cartera o tiene orden pendiente. Saltando.")
         continue
 
-    # E) Cooldown
     if ticker_base in cooldowns:
         try:
             fecha_stop = datetime.strptime(cooldowns[ticker_base], '%Y-%m-%d')
@@ -539,7 +553,6 @@ for señal in señales_ordenadas:
         except Exception:
             pass
 
-    # F) Sector
     sector_actual = obtener_sector(ticker_base)
     if sector_actual in estado_diario['sectores']:
         print(f"🏭 Sector {sector_actual} ya comprado hoy. Saltando {ticker_base}.")
@@ -554,7 +567,11 @@ for señal in señales_ordenadas:
         print("🚫 Noticias muy negativas. Saltando compra.")
         continue
 
-    # G) Análisis técnico
+    # NUEVO: filtro de earnings próximos
+    if tiene_earnings_proximos(ticker_base):
+        print(f"🚫 {ticker_base} presenta resultados en los próximos {DIAS_ANTES_EARNINGS} días. Saltando compra.")
+        continue
+
     req = StockBarsRequest(
         symbol_or_symbols=ticker_base,
         timeframe=TimeFrame.Day,
@@ -566,6 +583,16 @@ for señal in señales_ordenadas:
         bars = alpaca_client.get_stock_bars(req)
         df = bars.df.reset_index(level=0, drop=True)
 
+        # NUEVO: datos suficientes y vela reciente
+        if df.empty or len(df) < MIN_VELAS_REQUERIDAS:
+            print(f"⚠️ Datos insuficientes ({len(df)} velas) para {ticker_base}. Saltando.")
+            continue
+
+        ultima_fecha = df.index[-1].date()
+        if (ahora_madrid().date() - ultima_fecha).days > MAX_DIAS_VELA_ANTIGUA:
+            print(f"⚠️ Última vela antigua ({ultima_fecha}) para {ticker_base}. Saltando.")
+            continue
+
         df.ta.sma(length=20, append=True)
         df.ta.sma(length=50, append=True)
         df.ta.sma(length=200, append=True)
@@ -576,6 +603,24 @@ for señal in señales_ordenadas:
         df.ta.atr(length=22, append=True)
 
         u = df.iloc[-1]
+
+        # NUEVO: filtro de volatilidad (ATR%)
+        close_val = float(u['close'])
+        atr_pct = (float(u['ATRr_14']) / close_val) if close_val > 0 else 0
+        if atr_pct < ATR_MIN_PCT:
+            print(f"🚫 Volatilidad demasiado baja (ATR {atr_pct*100:.2f}% < {ATR_MIN_PCT*100:.1f}%). Saltando.")
+            continue
+        if atr_pct > ATR_MAX_PCT:
+            print(f"🚫 Volatilidad demasiado alta (ATR {atr_pct*100:.2f}% > {ATR_MAX_PCT*100:.1f}%). Saltando.")
+            continue
+
+        # NUEVO: filtro de sobreextensión respecto a SMA20
+        sma20_val = float(u['SMA_20']) if pd.notna(u['SMA_20']) else 0
+        extension = (close_val / sma20_val) if sma20_val > 0 else 0
+        if extension > MAX_EXTENSION_SMA20:
+            print(f"🚫 Sobreextendido (close/SMA20={extension:.2f} > {MAX_EXTENSION_SMA20}). Saltando.")
+            continue
+
         alcista = (
             (u['ADX_14'] > 20) and
             (u['close'] > u['SMA_200']) and
@@ -588,18 +633,17 @@ for señal in señales_ordenadas:
         if alcista:
             print("✅ COINCIDENCIA ALCISTA.")
 
-            # Estimar el mismo stop Chandelier que usará el guardián
             maximo_22 = float(df['high'].rolling(window=22).max().iloc[-1])
             atr_22 = float(u['ATRr_22'])
             stop_estimado = maximo_22 - (atr_22 * 3.0)
-            stop_estimado = min(stop_estimado, float(u['close']) * 0.98)
-            distancia_stop_usd = float(u['close']) - stop_estimado
+            stop_estimado = min(stop_estimado, close_val * 0.98)
+            distancia_stop_usd = close_val - stop_estimado
             if distancia_stop_usd <= 0:
                 distancia_stop_usd = float(u['ATRr_14']) * 2.0
 
             riesgo_eur = saldo_free_eur * RIESGO_POR_OPERACION
             cantidad_por_riesgo = (riesgo_eur * cambio_usd) / distancia_stop_usd
-            cantidad_maxima = ((saldo_free_eur * MAX_INVERSION_POR_OPERACION) * cambio_usd) / float(u['close'])
+            cantidad_maxima = ((saldo_free_eur * MAX_INVERSION_POR_OPERACION) * cambio_usd) / close_val
             cantidad_a_comprar = round(min(cantidad_por_riesgo, cantidad_maxima), 4)
 
             if cantidad_a_comprar <= 0:
@@ -638,7 +682,7 @@ for señal in señales_ordenadas:
                     guardar_bargo_vistos(bargo_vistos)
 
                 tickers_bloqueados.add(ticker_base)
-                saldo_free_eur -= (cantidad_a_comprar * float(u['close']) / cambio_usd)
+                saldo_free_eur -= (cantidad_a_comprar * close_val / cambio_usd)
             else:
                 print(f"Error al comprar {ticker_base} tras varios intentos.")
         else:
