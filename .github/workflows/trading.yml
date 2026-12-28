@@ -2,7 +2,6 @@ name: Bot de Trading en la Nube
 
 on:
   # El disparo automático se hace desde cron-job.org mediante workflow_dispatch.
-  # El schedule interno de GitHub queda desactivado porque es poco fiable (retrasos de horas).
   workflow_dispatch:
     inputs:
       script:
@@ -14,8 +13,6 @@ on:
           - guardian
           - maestro
 
-# Evita que dos ejecuciones se solapen y pisen los JSON de estado.
-# Si llega una nueva mientras hay otra corriendo, se queda en cola (no se cancela).
 concurrency:
   group: trading-system
   cancel-in-progress: false
@@ -35,16 +32,16 @@ jobs:
       - name: Configurar Python
         uses: actions/setup-python@v5
         with:
-             python-version: '3.11'
-             cache: 'pip'
-             cache-dependency-path: requirements.txt
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
 
       - name: Instalar dependencias
         run: pip install -r requirements.txt
 
       - name: Comprobar imports críticos
         run: |
-          python -c "import alpaca, pandas, pandas_ta_classic, requests, finnhub, vaderSentiment; print('Imports OK')"
+          python -c "import alpaca, pandas, pandas_ta_classic, requests, finnhub, vaderSentiment, pandas_market_calendars; print('Imports OK')"
 
       - name: Preflight de secrets
         env:
@@ -96,8 +93,7 @@ jobs:
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
 
-          # Añadir solo los archivos de estado que existan
-          for f in cooldowns.json posiciones_meta.json estado_diario.json; do
+          for f in cooldowns.json posiciones_meta.json estado_diario.json historial_equity.json sectores_cache.json bargo_vistos.json; do
             if [ -f "$f" ]; then
               git add "$f"
             fi
