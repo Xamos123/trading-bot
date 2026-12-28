@@ -4,5 +4,11 @@
         "equity_eur": 4994.85,
         "cash_eur": 4039.14,
         "spy_close": 738.63
+    },
+    {
+        "fecha": "2026-12-29",
+        "equity_eur": 4996.11,
+        "cash_eur": 4039.14,
+        "spy_close": 738.63
     }
 ]
