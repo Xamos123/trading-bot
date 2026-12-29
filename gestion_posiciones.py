@@ -143,6 +143,38 @@ def guardar_en_cooldown(ticker):
     cooldowns[ticker] = hoy_madrid_str()
     guardar_json('cooldowns.json', cooldowns)
 
+def registrar_trade(evento):
+    trades = cargar_json('trades_log.json', [])
+    trades.append(evento)
+    guardar_json('trades_log.json', trades[-2000:])
+
+def actualizar_metricas():
+    trades = cargar_json('trades_log.json', [])
+    cierres = [
+        t for t in trades
+        if t.get('tipo') in ('cierre_stop', 'cierre_tiempo', 'cierre_bajista')
+        and isinstance(t.get('pnl_pct'), (int, float))
+    ]
+    total = len(cierres)
+    ganadores = sum(1 for t in cierres if float(t.get('pnl_pct', 0)) > 0)
+    perdedores = sum(1 for t in cierres if float(t.get('pnl_pct', 0)) <= 0)
+    pnl_total_usd = sum(float(t.get('pnl_usd', 0) or 0) for t in cierres)
+    ganancias = sum(float(t.get('pnl_usd', 0) or 0) for t in cierres if float(t.get('pnl_usd', 0) or 0) > 0)
+    perdidas = sum(abs(float(t.get('pnl_usd', 0) or 0)) for t in cierres if float(t.get('pnl_usd', 0) or 0) < 0)
+    profit_factor = (ganancias / perdidas) if perdidas > 0 else None
+    parciales = [t for t in trades if t.get('tipo') == 'beneficio_parcial']
+    metricas = {
+        "fecha_actualizacion": ahora_madrid().isoformat(timespec='seconds'),
+        "cierres_totales": total,
+        "ganadores": ganadores,
+        "perdedores": perdedores,
+        "win_rate": round(ganadores / total, 4) if total else None,
+        "pnl_total_usd": round(pnl_total_usd, 2),
+        "profit_factor": round(profit_factor, 3) if profit_factor is not None else None,
+        "beneficios_parciales": len(parciales)
+    }
+    guardar_json('metricas.json', metricas)
+
 def obtener_posiciones():
     resp = peticion_t212(f"{T212_BASE_URL}/equity/portfolio")
     if resp:
@@ -191,17 +223,60 @@ def comprobar_stops_disparados():
 
     hoy = hoy_madrid_str()
     cooldowns = cargar_cooldowns()
+    meta = cargar_meta()
 
     for item in items:
         orden = item.get('order', {})
         if orden.get('type') == 'STOP' and orden.get('status') == 'FILLED':
             fecha_orden = orden.get('dateModified', '')[:10]
             if fecha_orden == hoy:
-                ticker = orden.get('ticker', '').replace('_US_EQ', '').strip().upper()
+                ticker_t212 = (orden.get('ticker') or '').strip()
+                ticker = ticker_t212.replace('_US_EQ', '').strip().upper()
                 if not ticker:
                     continue
                 if cooldowns.get(ticker) == hoy:
                     continue
+
+                info = meta.get(ticker_t212, {})
+                precio_entrada = float(info.get('precio_entrada', 0) or 0)
+                cantidad_meta = float(info.get('cantidad', 0) or 0)
+                cantidad_fill = abs(float(orden.get('filledQuantity', 0) or orden.get('quantity', 0) or 0))
+                cantidad = cantidad_fill or cantidad_meta
+                precio_salida = 0.0
+                for campo in ('fillPrice', 'price', 'stopPrice'):
+                    if orden.get(campo):
+                        try:
+                            precio_salida = float(orden.get(campo))
+                            break
+                        except Exception:
+                            pass
+                if precio_salida == 0:
+                    try:
+                        fv = float(orden.get('filledValue', 0) or 0)
+                        if fv and cantidad:
+                            precio_salida = fv / cantidad
+                    except Exception:
+                        pass
+
+                pnl_pct = None
+                pnl_usd = None
+                if precio_entrada > 0 and precio_salida > 0 and cantidad > 0:
+                    pnl_pct = (precio_salida - precio_entrada) / precio_entrada
+                    pnl_usd = (precio_salida - precio_entrada) * cantidad
+
+                registrar_trade({
+                    "fecha": ahora_madrid().isoformat(timespec='seconds'),
+                    "tipo": "cierre_stop",
+                    "ticker": ticker,
+                    "cantidad": cantidad,
+                    "precio_usd": round(precio_salida, 2) if precio_salida else None,
+                    "precio_entrada_usd": round(precio_entrada, 2) if precio_entrada else None,
+                    "pnl_pct": round(pnl_pct, 4) if pnl_pct is not None else None,
+                    "pnl_usd": round(pnl_usd, 2) if pnl_usd is not None else None,
+                    "motivo": "Stop ejecutado"
+                })
+                actualizar_metricas()
+
                 guardar_en_cooldown(ticker)
                 enviar_telegram(
                     f"⚠️ <b>STOP LOSS EJECUTADO</b>\nActivo: {ticker}\n"
@@ -243,11 +318,16 @@ def ejecutar_guardian():
             meta[ticker_t212] = {
                 "fecha_entrada": hoy_madrid_str(),
                 "precio_entrada": precio_medio,
-                "beneficio_parcial_tomado": False
+                "beneficio_parcial_tomado": False,
+                "cantidad": cantidad
             }
             guardar_meta(meta)
 
         info_meta = meta[ticker_t212]
+        if abs(float(info_meta.get('cantidad', 0) or 0) - cantidad) > 1e-6:
+            info_meta['cantidad'] = cantidad
+            guardar_meta(meta)
+
         try:
             dias_abiertos = (ahora_madrid().replace(tzinfo=None) - datetime.strptime(info_meta['fecha_entrada'], '%Y-%m-%d')).days
         except Exception:
@@ -260,9 +340,23 @@ def ejecutar_guardian():
 
         if dias_abiertos >= DIAS_SALIDA_POR_TIEMPO and beneficio_pct < 0.01:
             if vender_acciones(ticker_t212, cantidad):
+                pnl_pct = (precio_actual - precio_medio) / precio_medio if precio_medio > 0 else 0
+                pnl_usd = (precio_actual - precio_medio) * cantidad
+                registrar_trade({
+                    "fecha": ahora_madrid().isoformat(timespec='seconds'),
+                    "tipo": "cierre_tiempo",
+                    "ticker": ticker_alpaca,
+                    "cantidad": cantidad,
+                    "precio_usd": round(precio_actual, 2),
+                    "precio_entrada_usd": round(precio_medio, 2),
+                    "pnl_pct": round(pnl_pct, 4),
+                    "pnl_usd": round(pnl_usd, 2),
+                    "motivo": f"Salida por tiempo ({dias_abiertos} días)"
+                })
+                actualizar_metricas()
                 enviar_telegram(
                     f"⏰ <b>SALIDA POR TIEMPO</b>\nActivo: {ticker_alpaca}\n"
-                    f"{dias_abiertos} días plano. Cerrando posición."
+                    f"{dias_abiertos} días plano. Cerrando posición.\nPnL: {pnl_pct*100:.2f}%"
                 )
                 for o in obtener_ordenes_stop(ticker_t212):
                     cancelar_orden(o['id'])
@@ -274,11 +368,26 @@ def ejecutar_guardian():
         if beneficio_pct >= BENEFICIO_PARCIAL and not info_meta.get('beneficio_parcial_tomado', False):
             cantidad_a_vender = cantidad / 2
             if vender_acciones(ticker_t212, cantidad_a_vender):
+                pnl_pct = (precio_actual - precio_medio) / precio_medio if precio_medio > 0 else 0
+                pnl_usd = (precio_actual - precio_medio) * cantidad_a_vender
+                registrar_trade({
+                    "fecha": ahora_madrid().isoformat(timespec='seconds'),
+                    "tipo": "beneficio_parcial",
+                    "ticker": ticker_alpaca,
+                    "cantidad": cantidad_a_vender,
+                    "precio_usd": round(precio_actual, 2),
+                    "precio_entrada_usd": round(precio_medio, 2),
+                    "pnl_pct": round(pnl_pct, 4),
+                    "pnl_usd": round(pnl_usd, 2),
+                    "motivo": f"Beneficio parcial +{beneficio_pct*100:.1f}%"
+                })
+                actualizar_metricas()
                 enviar_telegram(
                     f"💰 <b>BENEFICIO PARCIAL</b>\nActivo: {ticker_alpaca}\n"
                     f"Subida del {beneficio_pct*100:.1f}%. Vendida la mitad."
                 )
                 info_meta['beneficio_parcial_tomado'] = True
+                info_meta['cantidad'] = cantidad - cantidad_a_vender
                 guardar_meta(meta)
                 cantidad = cantidad - cantidad_a_vender
                 for o in obtener_ordenes_stop(ticker_t212):
@@ -323,7 +432,6 @@ def ejecutar_guardian():
                         f"Stop: {nuevo_stop} USD\nCantidad: {cantidad} acc."
                     )
             else:
-                # Nunca bajar un stop existente cuando cambia la cantidad
                 max_stop_existente = 0.0
                 orden_qty = 0.0
                 for orden in ordenes_actuales:
