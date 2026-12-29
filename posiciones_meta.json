@@ -5,6 +5,7 @@
         "beneficio_parcial_tomado": false,
         "cantidad": 2.5267,
         "stop_inicial_usd": 351.46,
-        "R_usd": 50.2022
+        "R_usd": 50.2022,
+        "visto_en_cartera": true
     }
 }
