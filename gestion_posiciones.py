@@ -37,7 +37,7 @@ if faltan:
 # Real: https://live.trading212.com/api/v0
 T212_BASE_URL = "https://demo.trading212.com/api/v0"
 
-# --- KILL SWITCH (opcional) ---
+# --- KILL SWITCH ---
 if os.environ.get("STOP_TRADING") == "1" or os.path.exists("STOP_TRADING"):
     print("🛑 STOP_TRADING activo. El guardián no modificará nada.")
     exit(0)
@@ -83,10 +83,6 @@ def enviar_telegram(mensaje):
         print(f"Error enviando Telegram: {e}")
 
 def peticion_t212(url, metodo="GET", json_data=None):
-    """
-    GET: hasta 3 intentos (idempotente).
-    POST/DELETE: 1 solo intento para evitar duplicar stops/ventas si se pierde respuesta.
-    """
     intentos = 3 if metodo == "GET" else 1
     espera = 3
     for intento in range(intentos):
@@ -256,6 +252,9 @@ def ejecutar_guardian():
             meta[ticker_t212] = {
                 "fecha_entrada": hoy_madrid_str(),
                 "precio_entrada": precio_medio,
+                "precio_entrada_senal_usd": None,
+                "stop_inicial_usd": None,
+                "R_usd": None,
                 "beneficio_parcial_tomado": False,
                 "cantidad": cantidad
             }
@@ -269,7 +268,13 @@ def ejecutar_guardian():
         if abs(float(info_meta.get('cantidad', 0) or 0) - cantidad) > 1e-6:
             info_meta['cantidad'] = cantidad
             changed_meta = True
+
         if changed_meta:
+            if info_meta.get('stop_inicial_usd') and precio_medio > 0:
+                try:
+                    info_meta['R_usd'] = round(max(precio_medio - float(info_meta['stop_inicial_usd']), precio_medio * 0.01), 4)
+                except Exception:
+                    pass
             guardar_meta(meta)
 
         try:
@@ -281,6 +286,22 @@ def ejecutar_guardian():
         if not abierto:
             print(f"⏸️ Mercado cerrado. No se modifica la posición {ticker_alpaca}.")
             continue
+
+        ordenes_para_r = obtener_ordenes_stop(ticker_t212)
+        if not info_meta.get('R_usd') or float(info_meta.get('R_usd', 0) or 0) <= 0:
+            stop_inicial = float(info_meta.get('stop_inicial_usd', 0) or 0)
+            if stop_inicial <= 0 and ordenes_para_r:
+                try:
+                    stop_inicial = float(ordenes_para_r[0].get('stopPrice', 0) or 0)
+                except Exception:
+                    stop_inicial = 0
+            if stop_inicial <= 0:
+                stop_inicial = round(precio_medio * 0.92, 2)
+            info_meta['stop_inicial_usd'] = stop_inicial
+            info_meta['R_usd'] = round(max(precio_medio - stop_inicial, precio_medio * 0.01), 4)
+            guardar_meta(meta)
+
+        R_usd = float(info_meta.get('R_usd', 0) or 0)
 
         if dias_abiertos >= DIAS_SALIDA_POR_TIEMPO and beneficio_pct < 0.01:
             if vender_acciones(ticker_t212, cantidad):
@@ -297,12 +318,13 @@ def ejecutar_guardian():
                 enviar_telegram(f"⚠️ <b>ERROR VENTA TIEMPO</b>\nNo se pudo cerrar {ticker_alpaca} por tiempo. Revisa T212.")
             continue
 
-        if beneficio_pct >= BENEFICIO_PARCIAL and not info_meta.get('beneficio_parcial_tomado', False):
+        target_parcial = precio_medio + 2.0 * R_usd if R_usd > 0 else precio_medio * (1 + BENEFICIO_PARCIAL)
+        if precio_actual >= target_parcial and not info_meta.get('beneficio_parcial_tomado', False):
             cantidad_a_vender = cantidad / 2
             if vender_acciones(ticker_t212, cantidad_a_vender):
                 enviar_telegram(
                     f"💰 <b>BENEFICIO PARCIAL</b>\nActivo: {ticker_alpaca}\n"
-                    f"Subida del {beneficio_pct*100:.1f}%. Vendida la mitad."
+                    f"Alcanzado 2R ({target_parcial:.2f} USD). Vendida la mitad."
                 )
                 info_meta['beneficio_parcial_tomado'] = True
                 info_meta['cantidad'] = cantidad - cantidad_a_vender
@@ -332,7 +354,11 @@ def ejecutar_guardian():
             nuevo_stop = round(maximo_reciente - (atr_actual * MULTIPLICADOR_ATR), 2)
 
             if info_meta.get('beneficio_parcial_tomado', False) and precio_medio > 0:
-                break_even = round(precio_medio * 1.001, 2)
+                R_usd = float(info_meta.get('R_usd', 0) or 0)
+                if R_usd > 0:
+                    break_even = round(precio_medio + 0.5 * R_usd, 2)
+                else:
+                    break_even = round(precio_medio * 1.001, 2)
                 nuevo_stop = max(nuevo_stop, break_even)
 
             tope_actual = round(precio_actual * 0.98, 2)
