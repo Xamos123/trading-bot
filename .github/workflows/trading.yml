@@ -92,7 +92,7 @@ jobs:
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
 
-          for f in cooldowns.json posiciones_meta.json estado_diario.json historial_equity.json sectores_cache.json bargo_vistos.json; do
+          for f in cooldowns.json posiciones_meta.json estado_diario.json historial_equity.json sectores_cache.json bargo_vistos.json trades_log.json metricas.json circuit_breaker.json; do
             if [ -f "$f" ]; then
               git add "$f"
             fi
