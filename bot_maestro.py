@@ -40,7 +40,7 @@ if faltan:
 # Real: https://live.trading212.com/api/v0
 T212_BASE_URL = "https://demo.trading212.com/api/v0"
 
-# --- KILL SWITCH (opcional) ---
+# --- KILL SWITCH ---
 if os.environ.get("STOP_TRADING") == "1" or os.path.exists("STOP_TRADING"):
     print("🛑 STOP_TRADING activo. El bot no operará.")
     exit(0)
@@ -49,6 +49,7 @@ if os.environ.get("STOP_TRADING") == "1" or os.path.exists("STOP_TRADING"):
 RIESGO_POR_OPERACION = 0.015
 MAX_INVERSION_POR_OPERACION = 0.10
 MAX_INVERSION_TOTAL = 0.60
+MAX_RIESGO_TOTAL_ABIERTO = 0.045
 MAX_OPERACIONES_DIA = 2
 MAX_POSICIONES_ABIERTAS = 5
 DIAS_COOLDOWN = 3
@@ -61,6 +62,7 @@ ATR_MAX_PCT = 0.07
 MAX_EXTENSION_SMA20 = 1.10
 MIN_VELAS_REQUERIDAS = 200
 MAX_DIAS_VELA_ANTIGUA = 5
+DIAS_RS = 60
 
 SPY_ATR_ALTO = 0.025
 SPY_ATR_EXTREMO = 0.035
@@ -148,10 +150,6 @@ def enviar_telegram(mensaje):
         print(f"Error enviando Telegram: {e}")
 
 def peticion_segura(url, auth_obj=None, metodo="GET", json_data=None, headers=None):
-    """
-    GET: hasta 3 intentos (idempotente).
-    POST/DELETE: 1 solo intento para evitar órdenes duplicadas si se pierde la respuesta.
-    """
     intentos = 3 if metodo == "GET" else 1
     espera = 3
     for intento in range(intentos):
@@ -233,6 +231,12 @@ def cargar_cache_sectores():
 
 def guardar_cache_sectores(cache):
     guardar_json('sectores_cache.json', cache)
+
+def cargar_meta():
+    return cargar_json('posiciones_meta.json', {})
+
+def guardar_meta(meta):
+    guardar_json('posiciones_meta.json', meta)
 
 def cargar_circuit_breaker():
     return cargar_json('circuit_breaker.json', {"equity_max": 0.0, "pausado_hasta": ""})
@@ -380,6 +384,37 @@ def obtener_cartera_y_ordenes():
 
     return bloqueados, posiciones_dict
 
+def calcular_riesgo_abierto_eur(posiciones_dict, cambio_usd):
+    if not posiciones_dict or cambio_usd <= 0:
+        return 0.0
+    resp = peticion_segura(f"{T212_BASE_URL}/equity/orders", auth_obj=t212_auth)
+    stops = {}
+    if resp:
+        try:
+            for o in resp.json():
+                if o.get('type') == 'STOP' and (o.get('quantity', 0) or 0) < 0:
+                    t = (o.get('ticker') or '').strip().upper()
+                    sp = float(o.get('stopPrice', 0) or 0)
+                    if t and sp > 0:
+                        stops[t] = max(stops.get(t, 0.0), sp)
+        except Exception:
+            pass
+    meta = cargar_meta()
+    total_usd = 0.0
+    for base, pos in posiciones_dict.items():
+        t212 = pos['ticker_t212'].strip().upper()
+        qty = pos['quantity']
+        precio = pos['currentPrice']
+        stop = stops.get(t212)
+        if stop is None:
+            info = meta.get(t212, {})
+            stop = float(info.get('stop_inicial_usd', 0) or info.get('stop_estimado_usd', 0) or 0)
+        if stop <= 0:
+            stop = precio * 0.90
+        riesgo = max(0.0, precio - stop) * qty
+        total_usd += riesgo
+    return total_usd / cambio_usd
+
 def cancelar_stops_ticker(ticker_t212):
     resp = peticion_segura(f"{T212_BASE_URL}/equity/orders", auth_obj=t212_auth)
     if not resp:
@@ -419,12 +454,20 @@ def mercado_general_alcista():
         spy_atr_pct = float(u['ATRr_14']) / spy_close if spy_close > 0 else 0.0
     except Exception:
         spy_atr_pct = 0.0
+
+    spy_ret_60 = None
+    try:
+        if len(df) > DIAS_RS:
+            spy_ret_60 = (spy_close / float(df['close'].iloc[-(DIAS_RS + 1)])) - 1
+    except Exception:
+        spy_ret_60 = None
+
     if u['close'] > u['SMA_200']:
-        print(f"✅ Mercado general alcista (SPY {spy_close:.2f} > SMA200 | ATR% {spy_atr_pct*100:.2f}%).")
-        return True, spy_close, spy_atr_pct
+        print(f"✅ Mercado general alcista (SPY {spy_close:.2f} > SMA200 | ATR% {spy_atr_pct*100:.2f}% | Ret60 {spy_ret_60*100 if spy_ret_60 is not None else 0:.2f}%).")
+        return True, spy_close, spy_atr_pct, spy_ret_60
     else:
         print(f"🚨 Mercado en caída (SPY {spy_close:.2f} < SMA200 | ATR% {spy_atr_pct*100:.2f}%).")
-        return False, spy_close, spy_atr_pct
+        return False, spy_close, spy_atr_pct, spy_ret_60
 
 def registrar_historial_equity(equity_eur, cash_eur, spy_close, spy_atr_pct=None):
     historial = cargar_json('historial_equity.json', [])
@@ -452,7 +495,7 @@ if not es_dia_de_bolsa_manana():
     enviar_telegram("💤 <b>Bot inactivo</b>: Mañana es fin de semana o festivo NYSE.")
     exit()
 
-alcista, spy_close, spy_atr_pct = mercado_general_alcista()
+alcista, spy_close, spy_atr_pct, spy_ret_60 = mercado_general_alcista()
 if not alcista:
     enviar_telegram("🚨 <b>Alerta Macro</b>: SPY en tendencia bajista. No se compra hoy.")
     cuenta = obtener_datos_cuenta()
@@ -546,6 +589,8 @@ inversion_actual_eur = 0.0
 if cambio_usd > 0:
     inversion_actual_eur = sum(p['quantity'] * p['currentPrice'] for p in posiciones_dict.values()) / cambio_usd
 
+heat_actual_eur = calcular_riesgo_abierto_eur(posiciones_dict, cambio_usd)
+
 # Circuit breaker
 cb = cargar_circuit_breaker()
 if float(cb.get('equity_max', 0) or 0) <= 0:
@@ -570,7 +615,7 @@ if caida >= CIRCUIT_BREAKER_CAIDA and not pausa_activa:
     )
 guardar_circuit_breaker(cb)
 
-print(f"Saldo disponible: {saldo_free_eur:.2f} EUR | Equity total: {equity_total_eur:.2f} EUR | Inversión: {inversion_actual_eur:.2f} EUR | Cambio: {cambio_usd:.4f} USD")
+print(f"Saldo disponible: {saldo_free_eur:.2f} EUR | Equity total: {equity_total_eur:.2f} EUR | Inversión: {inversion_actual_eur:.2f} EUR | Heat: {heat_actual_eur:.2f} EUR | Cambio: {cambio_usd:.4f} USD")
 print(f"Tickers bloqueados: {sorted(tickers_bloqueados)}")
 print(f"Posiciones abiertas ({len(posiciones_dict)}): {sorted(posiciones_dict.keys())}")
 print(f"Estado diario: {estado_diario}")
@@ -681,6 +726,14 @@ for señal in señales_ordenadas:
 
         u = df.iloc[-1]
         close_val = float(u['close'])
+
+        # Filtro de Fuerza Relativa vs SPY
+        if spy_ret_60 is not None and len(df) > DIAS_RS:
+            ret_activo_60 = (close_val / float(df['close'].iloc[-(DIAS_RS + 1)])) - 1
+            if ret_activo_60 <= spy_ret_60:
+                print(f"🚫 RS vs SPY insuficiente (activo {ret_activo_60*100:.2f}% vs SPY {spy_ret_60*100:.2f}%). Saltando.")
+                continue
+
         atr_pct = (float(u['ATRr_14']) / close_val) if close_val > 0 else 0
         if atr_pct < ATR_MIN_PCT:
             print(f"🚫 ATR {atr_pct*100:.2f}% demasiado bajo. Saltando.")
@@ -717,6 +770,14 @@ for señal in señales_ordenadas:
 
             equity_base = equity_total_eur
             riesgo_eur = equity_base * RIESGO_POR_OPERACION * factor_volatilidad
+
+            max_heat_eur = equity_base * MAX_RIESGO_TOTAL_ABIERTO
+            disponible_heat = max_heat_eur - heat_actual_eur
+            if disponible_heat <= 0:
+                print("🛑 Límite de riesgo abierto total alcanzado. Saltando.")
+                continue
+            riesgo_eur = min(riesgo_eur, disponible_heat)
+
             max_inv_por_activo = equity_base * MAX_INVERSION_POR_OPERACION
             max_inv_total_restante = max(0.0, equity_base * MAX_INVERSION_TOTAL - inversion_actual_eur)
             max_inv_eur = min(max_inv_por_activo, saldo_free_eur * 0.98, max_inv_total_restante)
@@ -746,6 +807,24 @@ for señal in señales_ordenadas:
                     f"Cantidad: {cantidad_a_comprar}\nRiesgo: {riesgo_eur:.2f} EUR\nSentimiento: {sentimiento:.2f}\n"
                     f"Factor volatilidad: {factor_volatilidad}"
                 )
+
+                meta = cargar_meta()
+                meta[ticker_t212] = {
+                    "fecha_entrada": hoy_madrid_str(),
+                    "precio_entrada": round(close_val, 2),
+                    "precio_entrada_senal_usd": round(close_val, 2),
+                    "stop_inicial_usd": round(stop_estimado, 2),
+                    "R_usd": round(close_val - stop_estimado, 4),
+                    "beneficio_parcial_tomado": False,
+                    "cantidad": cantidad_a_comprar,
+                    "sector": sector_actual,
+                    "sentimiento": round(sentimiento, 2),
+                    "master_score": round(float(señal.get('master_score', 0) or 0), 4),
+                    "stop_estimado_usd": round(stop_estimado, 2),
+                    "riesgo_eur": round(riesgo_eur, 2)
+                }
+                guardar_meta(meta)
+
                 estado_diario['operaciones'] += 1
                 estado_diario['sectores'].append(sector_actual)
                 guardar_estado_diario(estado_diario)
@@ -756,6 +835,7 @@ for señal in señales_ordenadas:
                 tickers_bloqueados.add(ticker_base)
                 saldo_free_eur -= (cantidad_a_comprar * close_val / cambio_usd)
                 inversion_actual_eur += (cantidad_a_comprar * close_val / cambio_usd)
+                heat_actual_eur += riesgo_eur
             else:
                 print(f"Error al comprar {ticker_base}.")
                 enviar_telegram(
