@@ -1,7 +1,6 @@
 name: Bot de Trading en la Nube
 
 on:
-  # El disparo automático se hace desde cron-job.org mediante workflow_dispatch.
   workflow_dispatch:
     inputs:
       script:
