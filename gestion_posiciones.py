@@ -33,7 +33,8 @@ if faltan:
     print(f"❌ Faltan variables de entorno (secrets): {faltan}")
     exit(1)
 
-# --- URL T212 (cambiar a live.trading212.com el día de pasar a real) ---
+# Demo: https://demo.trading212.com/api/v0
+# Real: https://live.trading212.com/api/v0
 T212_BASE_URL = "https://demo.trading212.com/api/v0"
 
 # --- KILL SWITCH (opcional) ---
@@ -82,35 +83,46 @@ def enviar_telegram(mensaje):
         print(f"Error enviando Telegram: {e}")
 
 def peticion_t212(url, metodo="GET", json_data=None):
+    """
+    GET: hasta 3 intentos (idempotente).
+    POST/DELETE: 1 solo intento para evitar duplicar stops/ventas si se pierde respuesta.
+    """
+    intentos = 3 if metodo == "GET" else 1
     espera = 3
-    for intento in range(3):
+    for intento in range(intentos):
         try:
             if metodo == "GET":
                 resp = requests.get(url, auth=auth, timeout=12)
             elif metodo == "POST":
-                resp = requests.post(url, json=json_data, auth=auth, timeout=12)
+                resp = requests.post(url, json=json_data, auth=auth, timeout=15)
             elif metodo == "DELETE":
-                resp = requests.delete(url, auth=auth, timeout=12)
+                resp = requests.delete(url, auth=auth, timeout=15)
             else:
                 return None
 
             if resp.status_code in [200, 201, 204]:
                 return resp
 
-            wait = espera
-            if resp.status_code == 429:
+            if resp.status_code == 429 and metodo == "GET":
                 try:
                     data = resp.json()
                     wait = int(data.get("retryAfterSeconds", espera))
                 except Exception:
                     wait = espera
-                wait = min(max(wait, 3), 30)
+                time.sleep(min(max(wait, 3), 30))
+                espera += 5
+                continue
 
             print(f"HTTP {resp.status_code} en {metodo} {url}: {resp.text[:200]}")
+            if metodo != "GET":
+                return None
         except Exception as e:
             print(f"Error de red en {metodo} {url}: {e}")
-        time.sleep(espera)
-        espera += 5
+            if metodo != "GET":
+                return None
+        if metodo == "GET":
+            time.sleep(espera)
+            espera += 5
     return None
 
 def cargar_json(nombre, defecto):
@@ -142,38 +154,6 @@ def guardar_en_cooldown(ticker):
     cooldowns = cargar_cooldowns()
     cooldowns[ticker] = hoy_madrid_str()
     guardar_json('cooldowns.json', cooldowns)
-
-def registrar_trade(evento):
-    trades = cargar_json('trades_log.json', [])
-    trades.append(evento)
-    guardar_json('trades_log.json', trades[-2000:])
-
-def actualizar_metricas():
-    trades = cargar_json('trades_log.json', [])
-    cierres = [
-        t for t in trades
-        if t.get('tipo') in ('cierre_stop', 'cierre_tiempo', 'cierre_bajista')
-        and isinstance(t.get('pnl_pct'), (int, float))
-    ]
-    total = len(cierres)
-    ganadores = sum(1 for t in cierres if float(t.get('pnl_pct', 0)) > 0)
-    perdedores = sum(1 for t in cierres if float(t.get('pnl_pct', 0)) <= 0)
-    pnl_total_usd = sum(float(t.get('pnl_usd', 0) or 0) for t in cierres)
-    ganancias = sum(float(t.get('pnl_usd', 0) or 0) for t in cierres if float(t.get('pnl_usd', 0) or 0) > 0)
-    perdidas = sum(abs(float(t.get('pnl_usd', 0) or 0)) for t in cierres if float(t.get('pnl_usd', 0) or 0) < 0)
-    profit_factor = (ganancias / perdidas) if perdidas > 0 else None
-    parciales = [t for t in trades if t.get('tipo') == 'beneficio_parcial']
-    metricas = {
-        "fecha_actualizacion": ahora_madrid().isoformat(timespec='seconds'),
-        "cierres_totales": total,
-        "ganadores": ganadores,
-        "perdedores": perdedores,
-        "win_rate": round(ganadores / total, 4) if total else None,
-        "pnl_total_usd": round(pnl_total_usd, 2),
-        "profit_factor": round(profit_factor, 3) if profit_factor is not None else None,
-        "beneficios_parciales": len(parciales)
-    }
-    guardar_json('metricas.json', metricas)
 
 def obtener_posiciones():
     resp = peticion_t212(f"{T212_BASE_URL}/equity/portfolio")
@@ -223,60 +203,17 @@ def comprobar_stops_disparados():
 
     hoy = hoy_madrid_str()
     cooldowns = cargar_cooldowns()
-    meta = cargar_meta()
 
     for item in items:
         orden = item.get('order', {})
         if orden.get('type') == 'STOP' and orden.get('status') == 'FILLED':
             fecha_orden = orden.get('dateModified', '')[:10]
             if fecha_orden == hoy:
-                ticker_t212 = (orden.get('ticker') or '').strip()
-                ticker = ticker_t212.replace('_US_EQ', '').strip().upper()
+                ticker = orden.get('ticker', '').replace('_US_EQ', '').strip().upper()
                 if not ticker:
                     continue
                 if cooldowns.get(ticker) == hoy:
                     continue
-
-                info = meta.get(ticker_t212, {})
-                precio_entrada = float(info.get('precio_entrada', 0) or 0)
-                cantidad_meta = float(info.get('cantidad', 0) or 0)
-                cantidad_fill = abs(float(orden.get('filledQuantity', 0) or orden.get('quantity', 0) or 0))
-                cantidad = cantidad_fill or cantidad_meta
-                precio_salida = 0.0
-                for campo in ('fillPrice', 'price', 'stopPrice'):
-                    if orden.get(campo):
-                        try:
-                            precio_salida = float(orden.get(campo))
-                            break
-                        except Exception:
-                            pass
-                if precio_salida == 0:
-                    try:
-                        fv = float(orden.get('filledValue', 0) or 0)
-                        if fv and cantidad:
-                            precio_salida = fv / cantidad
-                    except Exception:
-                        pass
-
-                pnl_pct = None
-                pnl_usd = None
-                if precio_entrada > 0 and precio_salida > 0 and cantidad > 0:
-                    pnl_pct = (precio_salida - precio_entrada) / precio_entrada
-                    pnl_usd = (precio_salida - precio_entrada) * cantidad
-
-                registrar_trade({
-                    "fecha": ahora_madrid().isoformat(timespec='seconds'),
-                    "tipo": "cierre_stop",
-                    "ticker": ticker,
-                    "cantidad": cantidad,
-                    "precio_usd": round(precio_salida, 2) if precio_salida else None,
-                    "precio_entrada_usd": round(precio_entrada, 2) if precio_entrada else None,
-                    "pnl_pct": round(pnl_pct, 4) if pnl_pct is not None else None,
-                    "pnl_usd": round(pnl_usd, 2) if pnl_usd is not None else None,
-                    "motivo": "Stop ejecutado"
-                })
-                actualizar_metricas()
-
                 guardar_en_cooldown(ticker)
                 enviar_telegram(
                     f"⚠️ <b>STOP LOSS EJECUTADO</b>\nActivo: {ticker}\n"
@@ -290,7 +227,8 @@ def ejecutar_guardian():
     posiciones = obtener_posiciones()
     if posiciones is None:
         print("❌ No se pudo consultar /equity/portfolio. Abortando.")
-        return
+        enviar_telegram("❌ <b>Error</b>: No se pudo consultar /equity/portfolio en T212. Guardián abortado.")
+        exit(1)
 
     meta = cargar_meta()
 
@@ -324,8 +262,14 @@ def ejecutar_guardian():
             guardar_meta(meta)
 
         info_meta = meta[ticker_t212]
+        changed_meta = False
+        if precio_medio > 0 and abs(float(info_meta.get('precio_entrada', 0) or 0) - precio_medio) > 1e-6:
+            info_meta['precio_entrada'] = precio_medio
+            changed_meta = True
         if abs(float(info_meta.get('cantidad', 0) or 0) - cantidad) > 1e-6:
             info_meta['cantidad'] = cantidad
+            changed_meta = True
+        if changed_meta:
             guardar_meta(meta)
 
         try:
@@ -340,48 +284,22 @@ def ejecutar_guardian():
 
         if dias_abiertos >= DIAS_SALIDA_POR_TIEMPO and beneficio_pct < 0.01:
             if vender_acciones(ticker_t212, cantidad):
-                pnl_pct = (precio_actual - precio_medio) / precio_medio if precio_medio > 0 else 0
-                pnl_usd = (precio_actual - precio_medio) * cantidad
-                registrar_trade({
-                    "fecha": ahora_madrid().isoformat(timespec='seconds'),
-                    "tipo": "cierre_tiempo",
-                    "ticker": ticker_alpaca,
-                    "cantidad": cantidad,
-                    "precio_usd": round(precio_actual, 2),
-                    "precio_entrada_usd": round(precio_medio, 2),
-                    "pnl_pct": round(pnl_pct, 4),
-                    "pnl_usd": round(pnl_usd, 2),
-                    "motivo": f"Salida por tiempo ({dias_abiertos} días)"
-                })
-                actualizar_metricas()
                 enviar_telegram(
                     f"⏰ <b>SALIDA POR TIEMPO</b>\nActivo: {ticker_alpaca}\n"
-                    f"{dias_abiertos} días plano. Cerrando posición.\nPnL: {pnl_pct*100:.2f}%"
+                    f"{dias_abiertos} días plano. Cerrando posición."
                 )
                 for o in obtener_ordenes_stop(ticker_t212):
                     cancelar_orden(o['id'])
                 guardar_en_cooldown(ticker_alpaca)
                 del meta[ticker_t212]
                 guardar_meta(meta)
+            else:
+                enviar_telegram(f"⚠️ <b>ERROR VENTA TIEMPO</b>\nNo se pudo cerrar {ticker_alpaca} por tiempo. Revisa T212.")
             continue
 
         if beneficio_pct >= BENEFICIO_PARCIAL and not info_meta.get('beneficio_parcial_tomado', False):
             cantidad_a_vender = cantidad / 2
             if vender_acciones(ticker_t212, cantidad_a_vender):
-                pnl_pct = (precio_actual - precio_medio) / precio_medio if precio_medio > 0 else 0
-                pnl_usd = (precio_actual - precio_medio) * cantidad_a_vender
-                registrar_trade({
-                    "fecha": ahora_madrid().isoformat(timespec='seconds'),
-                    "tipo": "beneficio_parcial",
-                    "ticker": ticker_alpaca,
-                    "cantidad": cantidad_a_vender,
-                    "precio_usd": round(precio_actual, 2),
-                    "precio_entrada_usd": round(precio_medio, 2),
-                    "pnl_pct": round(pnl_pct, 4),
-                    "pnl_usd": round(pnl_usd, 2),
-                    "motivo": f"Beneficio parcial +{beneficio_pct*100:.1f}%"
-                })
-                actualizar_metricas()
                 enviar_telegram(
                     f"💰 <b>BENEFICIO PARCIAL</b>\nActivo: {ticker_alpaca}\n"
                     f"Subida del {beneficio_pct*100:.1f}%. Vendida la mitad."
@@ -392,6 +310,8 @@ def ejecutar_guardian():
                 cantidad = cantidad - cantidad_a_vender
                 for o in obtener_ordenes_stop(ticker_t212):
                     cancelar_orden(o['id'])
+            else:
+                enviar_telegram(f"⚠️ <b>ERROR BENEFICIO PARCIAL</b>\nNo se pudo vender la mitad de {ticker_alpaca}. Revisa T212.")
 
         try:
             req = StockBarsRequest(
@@ -431,6 +351,11 @@ def ejecutar_guardian():
                         f"🛡️ <b>STOP INICIAL COLOCADO</b>\nActivo: {ticker_alpaca}\n"
                         f"Stop: {nuevo_stop} USD\nCantidad: {cantidad} acc."
                     )
+                else:
+                    enviar_telegram(
+                        f"🚨 <b>ALERTA CRÍTICA</b>\nNo se pudo colocar el stop INICIAL de {ticker_alpaca}.\n"
+                        f"Posición SIN STOP. Revisa T212."
+                    )
             else:
                 max_stop_existente = 0.0
                 orden_qty = 0.0
@@ -463,11 +388,23 @@ def ejecutar_guardian():
                 if necesita_actualizar:
                     for orden in ordenes_actuales:
                         cancelar_orden(orden['id'])
-                    if colocar_stop(ticker_t212, nuevo_stop, cantidad):
+
+                    ok_stop = colocar_stop(ticker_t212, nuevo_stop, cantidad)
+                    if not ok_stop:
+                        time.sleep(3)
+                        ok_stop = colocar_stop(ticker_t212, nuevo_stop, cantidad)
+
+                    if ok_stop:
                         print(f"Stop actualizado para {ticker_alpaca}: {nuevo_stop} ({cantidad} acc.)")
                         enviar_telegram(
                             f"🛡️ <b>STOP ACTUALIZADO</b>\nActivo: {ticker_alpaca}\n"
                             f"Nuevo Stop: {nuevo_stop} USD\nCantidad protegida: {cantidad} acc."
+                        )
+                    else:
+                        print(f"🚨 CRÍTICO: no se pudo recolocar stop de {ticker_alpaca} tras cancelar el anterior.")
+                        enviar_telegram(
+                            f"🚨 <b>ALERTA CRÍTICA</b>\nNo se pudo colocar el stop de {ticker_alpaca}.\n"
+                            f"Posición temporalmente SIN STOP. Revisa T212 y coloca stop manualmente."
                         )
                 else:
                     print(f"✅ Stop vigente para {ticker_alpaca}: {max_stop_existente} USD ({cantidad} acc.) | Nuevo calculado: {nuevo_stop} USD")
