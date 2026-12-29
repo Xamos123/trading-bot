@@ -36,8 +36,16 @@ if faltan:
     print(f"❌ Faltan variables de entorno (secrets): {faltan}")
     exit(1)
 
+# --- 1.1. URL T212 (cambiar a live.trading212.com el día de pasar a real) ---
+T212_BASE_URL = "https://demo.trading212.com/api/v0"
+
+# --- 1.2. KILL SWITCH (opcional) ---
+if os.environ.get("STOP_TRADING") == "1" or os.path.exists("STOP_TRADING"):
+    print("🛑 STOP_TRADING activo. El bot no operará.")
+    exit(0)
+
 # --- 2. CONFIGURACIÓN ---
-RIESGO_POR_OPERACION = 0.03
+RIESGO_POR_OPERACION = 0.015
 MAX_INVERSION_POR_OPERACION = 0.10
 MAX_OPERACIONES_DIA = 2
 MAX_POSICIONES_ABIERTAS = 5
@@ -52,7 +60,6 @@ MAX_EXTENSION_SMA20 = 1.10
 MIN_VELAS_REQUERIDAS = 200
 MAX_DIAS_VELA_ANTIGUA = 5
 
-# Política anti-OTROS: False = si no se clasifica el sector, no se opera.
 PERMITIR_SECTOR_DESCONOCIDO = False
 
 TZ_MADRID = ZoneInfo("Europe/Madrid")
@@ -62,7 +69,6 @@ finnhub_client = finnhub.Client(api_key=FINNHUB_KEY) if FINNHUB_KEY else None
 analyzer = SentimentIntensityAnalyzer()
 
 SECTOR_MAP = {
-    # Acciones
     "AAPL": "TECNOLOGIA", "MSFT": "TECNOLOGIA", "GOOGL": "TECNOLOGIA", "NVDA": "TECNOLOGIA",
     "TSLA": "TECNOLOGIA", "DELL": "TECNOLOGIA", "AMD": "TECNOLOGIA", "QCOM": "TECNOLOGIA",
     "AMAT": "TECNOLOGIA", "AVGO": "TECNOLOGIA", "STX": "TECNOLOGIA", "PANW": "TECNOLOGIA",
@@ -81,12 +87,10 @@ SECTOR_MAP = {
     "CSX": "INDUSTRIAL",
     "AEE": "UTILITIES", "EVRG": "UTILITIES", "OGE": "UTILITIES",
     "ALB": "MATERIALES", "WELL": "INMOBILIARIO",
-    # ETFs índice
     "SPY": "INDICES", "VOO": "INDICES", "IVV": "INDICES", "VTI": "INDICES",
     "VV": "INDICES", "SCHX": "INDICES", "ITOT": "INDICES", "SPLG": "INDICES",
     "DIA": "INDICES", "IWM": "INDICES", "MDY": "INDICES",
     "QQQ": "TECNOLOGIA", "QQQM": "TECNOLOGIA", "ONEQ": "TECNOLOGIA",
-    # ETFs sectoriales
     "XLK": "TECNOLOGIA", "VGT": "TECNOLOGIA", "IYW": "TECNOLOGIA",
     "SMH": "TECNOLOGIA", "SOXX": "TECNOLOGIA", "SOXL": "TECNOLOGIA",
     "TQQQ": "TECNOLOGIA", "ARKK": "TECNOLOGIA", "ARKQ": "TECNOLOGIA",
@@ -108,7 +112,6 @@ SECTOR_MAP = {
     "SCHH": "INMOBILIARIO",
     "XLC": "COMUNICACIONES", "VOX": "COMUNICACIONES", "IYZ": "COMUNICACIONES",
     "FCOM": "COMUNICACIONES",
-    # ETFs renta fija / internacional / dividendos
     "TLT": "RENTA_FIJA", "IEF": "RENTA_FIJA", "SHY": "RENTA_FIJA",
     "BND": "RENTA_FIJA", "AGG": "RENTA_FIJA", "HYG": "RENTA_FIJA",
     "LQD": "RENTA_FIJA", "TIP": "RENTA_FIJA",
@@ -119,12 +122,9 @@ SECTOR_MAP = {
     "JEPI": "INDICES", "JEPQ": "INDICES",
 }
 
-# --- 3. CONEXIONES ---
 alpaca_client = StockHistoricalDataClient(ALPACA_KEY, ALPACA_SECRET)
 t212_auth = HTTPBasicAuth(T212_KEY, T212_SECRET)
-T212_BASE_URL = "https://demo.trading212.com/api/v0"
 
-# --- 4. UTILIDADES ---
 def ahora_madrid():
     return datetime.now(TZ_MADRID)
 
@@ -251,7 +251,6 @@ def mapear_industria_a_sector(industria):
 
     if any(k in ind for k in ["real estate", "reit", "property", "real estate investment"]):
         return "INMOBILIARIO"
-    # No usar "electric" a secas: "electrical equipment" es INDUSTRIAL
     if any(k in ind for k in ["utility", "utilities", "electric utility", "water utility",
                               "multi-utilities", "power generation", "gas distribution"]):
         return "UTILITIES"
@@ -539,7 +538,6 @@ for señal in señales_ordenadas:
     trade_key = señal.get('trade_key', '')
     ticker_t212 = f"{ticker_base}_US_EQ"
 
-    # A) Cierre anticipado por BEARISH en cartera
     if ticker_base in posiciones_dict and direccion == 'BEARISH':
         pos = posiciones_dict[ticker_base]
         sentimiento = sentimiento_noticias(ticker_base)
