@@ -36,7 +36,8 @@ if faltan:
     print(f"❌ Faltan variables de entorno (secrets): {faltan}")
     exit(1)
 
-# --- URL T212 (cambiar a live.trading212.com el día de pasar a real) ---
+# Demo: https://demo.trading212.com/api/v0
+# Real: https://live.trading212.com/api/v0
 T212_BASE_URL = "https://demo.trading212.com/api/v0"
 
 # --- KILL SWITCH (opcional) ---
@@ -61,11 +62,9 @@ MAX_EXTENSION_SMA20 = 1.10
 MIN_VELAS_REQUERIDAS = 200
 MAX_DIAS_VELA_ANTIGUA = 5
 
-# Volatilidad de mercado (SPY ATR%)
 SPY_ATR_ALTO = 0.025
 SPY_ATR_EXTREMO = 0.035
 
-# Circuit breaker de cuenta
 CIRCUIT_BREAKER_CAIDA = 0.08
 DIAS_PAUSA_CIRCUIT_BREAKER = 10
 
@@ -148,65 +147,47 @@ def enviar_telegram(mensaje):
     except Exception as e:
         print(f"Error enviando Telegram: {e}")
 
-def sentimiento_noticias(ticker):
-    if not finnhub_client:
-        return 0.0
-    try:
-        fecha_hoy = ahora_madrid().strftime('%Y-%m-%d')
-        fecha_ayer = (ahora_madrid() - timedelta(days=2)).strftime('%Y-%m-%d')
-        noticias = finnhub_client.company_news(ticker, _from=fecha_ayer, to=fecha_hoy)
-        if not noticias:
-            return 0.0
-        scores = [analyzer.polarity_scores(n.get('headline', ''))['compound'] for n in noticias[:3]]
-        return sum(scores) / len(scores) if scores else 0.0
-    except Exception:
-        return 0.0
-
-def tiene_earnings_proximos(ticker):
-    if not finnhub_client:
-        return False
-    try:
-        desde = hoy_madrid_str()
-        hasta = (ahora_madrid() + timedelta(days=DIAS_ANTES_EARNINGS)).strftime('%Y-%m-%d')
-        cal = finnhub_client.earnings_calendar(_from=desde, to=hasta, symbol=ticker)
-        if isinstance(cal, dict):
-            eventos = cal.get('earningsCalendar', []) or []
-            return len(eventos) > 0
-        return False
-    except Exception as e:
-        print(f"⚠️ No se pudo comprobar earnings de {ticker}: {e}")
-        return False
-
 def peticion_segura(url, auth_obj=None, metodo="GET", json_data=None, headers=None):
+    """
+    GET: hasta 3 intentos (idempotente).
+    POST/DELETE: 1 solo intento para evitar órdenes duplicadas si se pierde la respuesta.
+    """
+    intentos = 3 if metodo == "GET" else 1
     espera = 3
-    for intento in range(3):
+    for intento in range(intentos):
         try:
             if metodo == "GET":
                 resp = requests.get(url, auth=auth_obj, timeout=12, headers=headers)
             elif metodo == "POST":
-                resp = requests.post(url, auth=auth_obj, json=json_data, timeout=12, headers=headers)
+                resp = requests.post(url, auth=auth_obj, json=json_data, timeout=15, headers=headers)
             elif metodo == "DELETE":
-                resp = requests.delete(url, auth=auth_obj, timeout=12, headers=headers)
+                resp = requests.delete(url, auth=auth_obj, timeout=15, headers=headers)
             else:
                 return None
 
             if resp.status_code in [200, 201, 204]:
                 return resp
 
-            wait = espera
-            if resp.status_code == 429:
+            if resp.status_code == 429 and metodo == "GET":
                 try:
                     data = resp.json()
                     wait = int(data.get("retryAfterSeconds", espera))
                 except Exception:
                     wait = espera
-                wait = min(max(wait, 3), 30)
+                time.sleep(min(max(wait, 3), 30))
+                espera += 5
+                continue
 
             print(f"HTTP {resp.status_code} en {metodo} {url}: {resp.text[:200]}")
+            if metodo != "GET":
+                return None
         except Exception as e:
             print(f"Error en {metodo} {url}: {e}")
-        time.sleep(espera)
-        espera += 5
+            if metodo != "GET":
+                return None
+        if metodo == "GET":
+            time.sleep(espera)
+            espera += 5
     return None
 
 def cargar_json(nombre, defecto):
@@ -258,38 +239,6 @@ def cargar_circuit_breaker():
 
 def guardar_circuit_breaker(cb):
     guardar_json('circuit_breaker.json', cb)
-
-def registrar_trade(evento):
-    trades = cargar_json('trades_log.json', [])
-    trades.append(evento)
-    guardar_json('trades_log.json', trades[-2000:])
-
-def actualizar_metricas():
-    trades = cargar_json('trades_log.json', [])
-    cierres = [
-        t for t in trades
-        if t.get('tipo') in ('cierre_stop', 'cierre_tiempo', 'cierre_bajista')
-        and isinstance(t.get('pnl_pct'), (int, float))
-    ]
-    total = len(cierres)
-    ganadores = sum(1 for t in cierres if float(t.get('pnl_pct', 0)) > 0)
-    perdedores = sum(1 for t in cierres if float(t.get('pnl_pct', 0)) <= 0)
-    pnl_total_usd = sum(float(t.get('pnl_usd', 0) or 0) for t in cierres)
-    ganancias = sum(float(t.get('pnl_usd', 0) or 0) for t in cierres if float(t.get('pnl_usd', 0) or 0) > 0)
-    perdidas = sum(abs(float(t.get('pnl_usd', 0) or 0)) for t in cierres if float(t.get('pnl_usd', 0) or 0) < 0)
-    profit_factor = (ganancias / perdidas) if perdidas > 0 else None
-    parciales = [t for t in trades if t.get('tipo') == 'beneficio_parcial']
-    metricas = {
-        "fecha_actualizacion": ahora_madrid().isoformat(timespec='seconds'),
-        "cierres_totales": total,
-        "ganadores": ganadores,
-        "perdedores": perdedores,
-        "win_rate": round(ganadores / total, 4) if total else None,
-        "pnl_total_usd": round(pnl_total_usd, 2),
-        "profit_factor": round(profit_factor, 3) if profit_factor is not None else None,
-        "beneficios_parciales": len(parciales)
-    }
-    guardar_json('metricas.json', metricas)
 
 def mapear_industria_a_sector(industria):
     if not industria:
@@ -599,9 +548,13 @@ if cambio_usd > 0:
 
 # Circuit breaker
 cb = cargar_circuit_breaker()
-historial = cargar_json('historial_equity.json', [])
-max_hist = max([float(h.get('equity_eur', 0) or 0) for h in historial] or [0])
-cb['equity_max'] = max(float(cb.get('equity_max', 0) or 0), max_hist, equity_total_eur)
+if float(cb.get('equity_max', 0) or 0) <= 0:
+    cb['equity_max'] = equity_total_eur
+    cb['pausado_hasta'] = ""
+    guardar_circuit_breaker(cb)
+else:
+    cb['equity_max'] = max(float(cb.get('equity_max', 0) or 0), equity_total_eur)
+
 caida = (1 - equity_total_eur / cb['equity_max']) if cb['equity_max'] > 0 else 0
 hoy = hoy_madrid_str()
 pausado_hasta = cb.get('pausado_hasta', '') or ''
@@ -652,25 +605,14 @@ for señal in señales_ordenadas:
                 cooldowns[ticker_base] = hoy_madrid_str()
                 guardar_cooldowns(cooldowns)
                 pnl_pct = (precio_salida - precio_entrada) / precio_entrada if precio_entrada > 0 else 0
-                pnl_usd = (precio_salida - precio_entrada) * qty
-                registrar_trade({
-                    "fecha": ahora_madrid().isoformat(timespec='seconds'),
-                    "tipo": "cierre_bajista",
-                    "ticker": ticker_base,
-                    "cantidad": qty,
-                    "precio_usd": round(precio_salida, 2),
-                    "precio_entrada_usd": round(precio_entrada, 2),
-                    "pnl_pct": round(pnl_pct, 4),
-                    "pnl_usd": round(pnl_usd, 2),
-                    "sentimiento": round(sentimiento, 2),
-                    "motivo": "Señal BEARISH Bargo + sentimiento negativo"
-                })
-                actualizar_metricas()
                 enviar_telegram(f"🔴 <b>CIERRE POR SEÑAL BAJISTA</b>\nActivo: {ticker_base}\nCantidad: {qty}\nSentimiento: {sentimiento:.2f}\nPnL: {pnl_pct*100:.2f}%")
                 del posiciones_dict[ticker_base]
                 tickers_bloqueados.discard(ticker_base)
                 if trade_key and trade_key not in vistos_set:
                     bargo_vistos.append(trade_key); vistos_set.add(trade_key); guardar_bargo_vistos(bargo_vistos)
+            else:
+                print(f"No se pudo cerrar {ticker_base}.")
+                enviar_telegram(f"⚠️ <b>ERROR CIERRE</b>\nNo se pudo cerrar {ticker_base} por señal bajista. Revisa T212.")
         else:
             print("Sentimiento no suficientemente negativo. No se vende.")
         continue
@@ -790,6 +732,10 @@ for señal in señales_ordenadas:
             if cantidad_a_comprar <= 0:
                 continue
 
+            if cantidad_a_comprar * close_val < 1.0:
+                print(f"🚫 Importe de compra < 1 USD ({cantidad_a_comprar*close_val:.2f} USD). Saltando {ticker_base}.")
+                continue
+
             orden = {"ticker": ticker_t212, "quantity": cantidad_a_comprar}
             resp_orden = peticion_segura(f"{T212_BASE_URL}/equity/orders/market",
                                          auth_obj=t212_auth, metodo="POST", json_data=orden)
@@ -800,18 +746,6 @@ for señal in señales_ordenadas:
                     f"Cantidad: {cantidad_a_comprar}\nRiesgo: {riesgo_eur:.2f} EUR\nSentimiento: {sentimiento:.2f}\n"
                     f"Factor volatilidad: {factor_volatilidad}"
                 )
-                registrar_trade({
-                    "fecha": ahora_madrid().isoformat(timespec='seconds'),
-                    "tipo": "compra",
-                    "ticker": ticker_base,
-                    "sector": sector_actual,
-                    "cantidad": cantidad_a_comprar,
-                    "precio_usd": round(close_val, 2),
-                    "stop_estimado_usd": round(stop_estimado, 2),
-                    "riesgo_eur": round(riesgo_eur, 2),
-                    "sentimiento": round(sentimiento, 2),
-                    "motivo": "Bargo BULLISH + técnico 6/6 + filtros"
-                })
                 estado_diario['operaciones'] += 1
                 estado_diario['sectores'].append(sector_actual)
                 guardar_estado_diario(estado_diario)
@@ -824,6 +758,9 @@ for señal in señales_ordenadas:
                 inversion_actual_eur += (cantidad_a_comprar * close_val / cambio_usd)
             else:
                 print(f"Error al comprar {ticker_base}.")
+                enviar_telegram(
+                    f"⚠️ <b>ERROR COMPRA</b>\nActivo: {ticker_base}\nNo se pudo enviar la orden. Revisar T212 / logs."
+                )
         else:
             print("❌ Sin coincidencia técnica. No se opera.")
     except Exception as e:
