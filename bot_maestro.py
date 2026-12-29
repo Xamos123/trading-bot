@@ -668,7 +668,7 @@ print(f"Circuit breaker: máx {cb['equity_max']:.2f} | caída {caida*100:.2f}% |
 if pausa_activa:
     print(f"🛑 Circuit breaker activo hasta {pausado_hasta}. No se compran nuevas posiciones.")
 
-# --- 8A. CIERRES POR SEÑAL BAJISTA (independientes de límites de compra) ---
+# --- 8A. CIERRES POR SEÑAL BAJISTA ---
 for señal in señales_ordenadas:
     if señal.get('direction') != 'BEARISH':
         continue
@@ -717,7 +717,6 @@ num_posiciones_abiertas = len(posiciones_dict)
 
 sector_counts = {}
 for base, pos in posiciones_dict.items():
-    sec = None
     info = meta_global.get(pos['ticker_t212'], {})
     sec = info.get('sector')
     if not sec:
@@ -731,7 +730,6 @@ for señal in señales_ordenadas:
         continue
 
     ticker_base = señal['ticker']
-    direccion = 'BULLISH'
     trade_key = señal.get('trade_key', '')
     ticker_t212 = f"{ticker_base}_US_EQ"
 
@@ -770,7 +768,7 @@ for señal in señales_ordenadas:
         print(f"🏭 Sector {sector_actual} ya tiene {sector_counts.get(sector_actual, 0)} posiciones abiertas (máx {MAX_POSICIONES_POR_SECTOR}). Saltando.")
         continue
 
-    print(f"--- Analizando {ticker_base} (Sector: {sector_actual} | Señal: {direccion}) ---")
+    print(f"--- Analizando {ticker_base} (Sector: {sector_actual} | Señal: BULLISH) ---")
     sentimiento = sentimiento_noticias(ticker_base)
     print(f"📰 Sentimiento: {sentimiento:.2f}")
     if sentimiento < -0.3:
@@ -803,7 +801,6 @@ for señal in señales_ordenadas:
         u = df.iloc[-1]
         close_val = float(u['close'])
 
-        # Filtro de liquidez (ADTV sobre volumen IEX)
         try:
             vol_avg = df['volume'].rolling(window=20).mean().iloc[-1]
             adtv_usd = float(vol_avg) * close_val if pd.notna(vol_avg) else 0.0
@@ -813,7 +810,6 @@ for señal in señales_ordenadas:
             print(f"🚫 Liquidez insuficiente (ADTV IEX ${adtv_usd:,.0f} < ${MIN_ADTV_IEX_USD:,.0f}). Saltando.")
             continue
 
-        # Filtro de Fuerza Relativa vs SPY
         if spy_ret_60 is not None and len(df) > DIAS_RS:
             ret_activo_60 = (close_val / float(df['close'].iloc[-(DIAS_RS + 1)])) - 1
             if ret_activo_60 <= spy_ret_60:
