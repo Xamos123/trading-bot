@@ -69,6 +69,8 @@ SPY_ATR_EXTREMO = 0.035
 
 CIRCUIT_BREAKER_CAIDA = 0.08
 DIAS_PAUSA_CIRCUIT_BREAKER = 10
+DRAWDOWN_FACTOR_MEDIO = 0.04
+DRAWDOWN_FACTOR_ALTO = 0.06
 
 PERMITIR_SECTOR_DESCONOCIDO = False
 
@@ -244,6 +246,41 @@ def cargar_circuit_breaker():
 def guardar_circuit_breaker(cb):
     guardar_json('circuit_breaker.json', cb)
 
+def evaluar_circuit_breaker(equity_total_eur):
+    cb = cargar_circuit_breaker()
+    if float(cb.get('equity_max', 0) or 0) <= 0:
+        cb['equity_max'] = equity_total_eur
+        cb['pausado_hasta'] = ""
+        guardar_circuit_breaker(cb)
+    else:
+        cb['equity_max'] = max(float(cb.get('equity_max', 0) or 0), equity_total_eur)
+
+    caida = (1 - equity_total_eur / cb['equity_max']) if cb['equity_max'] > 0 else 0
+    hoy = hoy_madrid_str()
+    pausado_hasta = cb.get('pausado_hasta', '') or ''
+    pausa_activa = bool(pausado_hasta and hoy <= pausado_hasta)
+    if caida >= CIRCUIT_BREAKER_CAIDA and not pausa_activa:
+        pausado_hasta = (ahora_madrid() + timedelta(days=DIAS_PAUSA_CIRCUIT_BREAKER)).strftime('%Y-%m-%d')
+        cb['pausado_hasta'] = pausado_hasta
+        pausa_activa = True
+        enviar_telegram(
+            f"🛑 <b>CIRCUIT BREAKER ACTIVADO</b>\n"
+            f"Caída del {caida*100:.1f}% desde máximo {cb['equity_max']:.2f} EUR.\n"
+            f"Compras pausadas hasta {pausado_hasta}."
+        )
+    guardar_circuit_breaker(cb)
+
+    if pausa_activa:
+        factor_drawdown = 0.0
+    elif caida >= DRAWDOWN_FACTOR_ALTO:
+        factor_drawdown = 0.25
+    elif caida >= DRAWDOWN_FACTOR_MEDIO:
+        factor_drawdown = 0.5
+    else:
+        factor_drawdown = 1.0
+
+    return cb, caida, pausa_activa, pausado_hasta, factor_drawdown
+
 def mapear_industria_a_sector(industria):
     if not industria:
         return "OTROS"
@@ -345,11 +382,12 @@ def obtener_cambio_eur_usd():
 def obtener_cartera_y_ordenes():
     bloqueados = set()
     posiciones_dict = {}
+    stops_por_ticker = {}
 
     resp_pos = peticion_segura(f"{T212_BASE_URL}/equity/portfolio", auth_obj=t212_auth)
     if not resp_pos:
         print("❌ No se pudo consultar /equity/portfolio. Abortando.")
-        return None, None
+        return None, None, None
     try:
         for p in resp_pos.json():
             t212 = (p.get('ticker') or '').strip()
@@ -365,47 +403,45 @@ def obtener_cartera_y_ordenes():
             }
     except Exception as e:
         print(f"❌ Error leyendo portfolio: {e}. Abortando.")
-        return None, None
+        return None, None, None
 
     resp_ord = peticion_segura(f"{T212_BASE_URL}/equity/orders", auth_obj=t212_auth)
     if not resp_ord:
         print("❌ No se pudo consultar /equity/orders. Abortando.")
-        return None, None
+        return None, None, None
     try:
         for o in resp_ord.json():
             qty = o.get('quantity', 0) or 0
             t212 = (o.get('ticker') or '').strip()
-            if qty > 0 and t212:
-                base = t212.replace('_US_EQ', '').strip().upper()
+            if not t212:
+                continue
+            base = t212.replace('_US_EQ', '').strip().upper()
+            if qty > 0:
                 bloqueados.add(base)
+            if o.get('type') == 'STOP' and qty < 0:
+                try:
+                    sp = float(o.get('stopPrice', 0) or 0)
+                    if sp > 0:
+                        tkey = t212.upper()
+                        stops_por_ticker[tkey] = max(stops_por_ticker.get(tkey, 0.0), sp)
+                except Exception:
+                    pass
     except Exception as e:
         print(f"❌ Error leyendo órdenes pendientes: {e}. Abortando.")
-        return None, None
+        return None, None, None
 
-    return bloqueados, posiciones_dict
+    return bloqueados, posiciones_dict, stops_por_ticker
 
-def calcular_riesgo_abierto_eur(posiciones_dict, cambio_usd):
+def calcular_riesgo_abierto_eur(posiciones_dict, cambio_usd, stops_por_ticker):
     if not posiciones_dict or cambio_usd <= 0:
         return 0.0
-    resp = peticion_segura(f"{T212_BASE_URL}/equity/orders", auth_obj=t212_auth)
-    stops = {}
-    if resp:
-        try:
-            for o in resp.json():
-                if o.get('type') == 'STOP' and (o.get('quantity', 0) or 0) < 0:
-                    t = (o.get('ticker') or '').strip().upper()
-                    sp = float(o.get('stopPrice', 0) or 0)
-                    if t and sp > 0:
-                        stops[t] = max(stops.get(t, 0.0), sp)
-        except Exception:
-            pass
     meta = cargar_meta()
     total_usd = 0.0
     for base, pos in posiciones_dict.items():
         t212 = pos['ticker_t212'].strip().upper()
         qty = pos['quantity']
         precio = pos['currentPrice']
-        stop = stops.get(t212)
+        stop = stops_por_ticker.get(t212)
         if stop is None:
             info = meta.get(t212, {})
             stop = float(info.get('stop_inicial_usd', 0) or info.get('stop_estimado_usd', 0) or 0)
@@ -489,7 +525,47 @@ def registrar_historial_equity(equity_eur, cash_eur, spy_close, spy_atr_pct=None
         historial.append(entrada)
     guardar_json('historial_equity.json', historial[-1000:])
 
+def sentimiento_noticias(ticker):
+    if not finnhub_client:
+        return 0.0
+    try:
+        fecha_hoy = ahora_madrid().strftime('%Y-%m-%d')
+        fecha_ayer = (ahora_madrid() - timedelta(days=2)).strftime('%Y-%m-%d')
+        noticias = finnhub_client.company_news(ticker, _from=fecha_ayer, to=fecha_hoy)
+        if not noticias:
+            return 0.0
+        scores = [analyzer.polarity_scores(n.get('headline', ''))['compound'] for n in noticias[:3]]
+        return sum(scores) / len(scores) if scores else 0.0
+    except Exception:
+        return 0.0
+
+def tiene_earnings_proximos(ticker):
+    if not finnhub_client:
+        return False
+    try:
+        desde = hoy_madrid_str()
+        hasta = (ahora_madrid() + timedelta(days=DIAS_ANTES_EARNINGS)).strftime('%Y-%m-%d')
+        cal = finnhub_client.earnings_calendar(_from=desde, to=hasta, symbol=ticker)
+        if isinstance(cal, dict):
+            eventos = cal.get('earningsCalendar', []) or []
+            return len(eventos) > 0
+        return False
+    except Exception as e:
+        print(f"⚠️ No se pudo comprobar earnings de {ticker}: {e}")
+        return False
+
 # --- 5. EJECUCIÓN PRINCIPAL ---
+cuenta = obtener_datos_cuenta()
+if cuenta is None:
+    enviar_telegram("❌ <b>Error</b>: No se pudo consultar saldo T212. Bot abortado.")
+    exit(1)
+
+saldo_free_eur = cuenta['free']
+equity_total_eur = cuenta['total']
+
+# Circuit breaker y drawdown SIEMPRE, aunque el mercado esté bajista o sea festivo
+cb, caida, pausa_activa, pausado_hasta, factor_drawdown = evaluar_circuit_breaker(equity_total_eur)
+
 if not es_dia_de_bolsa_manana():
     print("⏳ Mañana es fin de semana o festivo NYSE.")
     enviar_telegram("💤 <b>Bot inactivo</b>: Mañana es fin de semana o festivo NYSE.")
@@ -498,17 +574,13 @@ if not es_dia_de_bolsa_manana():
 alcista, spy_close, spy_atr_pct, spy_ret_60 = mercado_general_alcista()
 if not alcista:
     enviar_telegram("🚨 <b>Alerta Macro</b>: SPY en tendencia bajista. No se compra hoy.")
-    cuenta = obtener_datos_cuenta()
-    if cuenta:
-        registrar_historial_equity(cuenta['total'], cuenta['free'], spy_close, spy_atr_pct)
+    registrar_historial_equity(equity_total_eur, saldo_free_eur, spy_close, spy_atr_pct)
     exit()
 
 if spy_atr_pct > SPY_ATR_EXTREMO:
     print(f"🛑 Volatilidad extrema en SPY (ATR% {spy_atr_pct*100:.2f}%). No se compra hoy.")
     enviar_telegram(f"🚨 <b>Volatilidad extrema</b>: ATR de SPY {spy_atr_pct*100:.2f}%. No se comprará hoy.")
-    cuenta = obtener_datos_cuenta()
-    if cuenta:
-        registrar_historial_equity(cuenta['total'], cuenta['free'], spy_close, spy_atr_pct)
+    registrar_historial_equity(equity_total_eur, saldo_free_eur, spy_close, spy_atr_pct)
     exit()
 
 factor_volatilidad = 1.0
@@ -570,17 +642,11 @@ for s in señales_ordenadas:
 señales_ordenadas = tickers_unicos
 
 # --- 7. ESTADO ---
-cuenta = obtener_datos_cuenta()
-if cuenta is None:
-    enviar_telegram("❌ <b>Error</b>: No se pudo consultar saldo T212. Bot abortado.")
-    exit(1)
-
-saldo_free_eur = cuenta['free']
-equity_total_eur = cuenta['total']
 cambio_usd = obtener_cambio_eur_usd()
 cooldowns = cargar_cooldowns()
 estado_diario = cargar_estado_diario()
-tickers_bloqueados, posiciones_dict = obtener_cartera_y_ordenes()
+
+tickers_bloqueados, posiciones_dict, stops_por_ticker = obtener_cartera_y_ordenes()
 if tickers_bloqueados is None:
     enviar_telegram("❌ <b>Error</b>: No se pudo consultar cartera/órdenes. Bot abortado.")
     exit(1)
@@ -589,41 +655,16 @@ inversion_actual_eur = 0.0
 if cambio_usd > 0:
     inversion_actual_eur = sum(p['quantity'] * p['currentPrice'] for p in posiciones_dict.values()) / cambio_usd
 
-heat_actual_eur = calcular_riesgo_abierto_eur(posiciones_dict, cambio_usd)
-
-# Circuit breaker
-cb = cargar_circuit_breaker()
-if float(cb.get('equity_max', 0) or 0) <= 0:
-    cb['equity_max'] = equity_total_eur
-    cb['pausado_hasta'] = ""
-    guardar_circuit_breaker(cb)
-else:
-    cb['equity_max'] = max(float(cb.get('equity_max', 0) or 0), equity_total_eur)
-
-caida = (1 - equity_total_eur / cb['equity_max']) if cb['equity_max'] > 0 else 0
-hoy = hoy_madrid_str()
-pausado_hasta = cb.get('pausado_hasta', '') or ''
-pausa_activa = bool(pausado_hasta and hoy <= pausado_hasta)
-if caida >= CIRCUIT_BREAKER_CAIDA and not pausa_activa:
-    pausado_hasta = (ahora_madrid() + timedelta(days=DIAS_PAUSA_CIRCUIT_BREAKER)).strftime('%Y-%m-%d')
-    cb['pausado_hasta'] = pausado_hasta
-    pausa_activa = True
-    enviar_telegram(
-        f"🛑 <b>CIRCUIT BREAKER ACTIVADO</b>\n"
-        f"Caída del {caida*100:.1f}% desde máximo {cb['equity_max']:.2f} EUR.\n"
-        f"Compras pausadas hasta {pausado_hasta}."
-    )
-guardar_circuit_breaker(cb)
+heat_actual_eur = calcular_riesgo_abierto_eur(posiciones_dict, cambio_usd, stops_por_ticker)
 
 print(f"Saldo disponible: {saldo_free_eur:.2f} EUR | Equity total: {equity_total_eur:.2f} EUR | Inversión: {inversion_actual_eur:.2f} EUR | Heat: {heat_actual_eur:.2f} EUR | Cambio: {cambio_usd:.4f} USD")
 print(f"Tickers bloqueados: {sorted(tickers_bloqueados)}")
 print(f"Posiciones abiertas ({len(posiciones_dict)}): {sorted(posiciones_dict.keys())}")
 print(f"Estado diario: {estado_diario}")
-print(f"Circuit breaker: máx {cb['equity_max']:.2f} | caída {caida*100:.2f}% | pausa activa: {pausa_activa}\n")
+print(f"Circuit breaker: máx {cb['equity_max']:.2f} | caída {caida*100:.2f}% | pausa activa: {pausa_activa} | factor_drawdown: {factor_drawdown}\n")
 
 if pausa_activa:
-    print(f"🛑 Circuit breaker activo hasta {pausado_hasta}. No se compra hoy.")
-    señales_ordenadas = []
+    print(f"🛑 Circuit breaker activo hasta {pausado_hasta}. No se compran nuevas posiciones (sí se procesan cierres por señal bajista).")
 
 # --- 8. BUCLE PRINCIPAL ---
 for señal in señales_ordenadas:
@@ -663,6 +704,9 @@ for señal in señales_ordenadas:
         continue
 
     if direccion != 'BULLISH':
+        continue
+
+    if pausa_activa:
         continue
 
     if estado_diario['operaciones'] >= MAX_OPERACIONES_DIA:
@@ -769,7 +813,7 @@ for señal in señales_ordenadas:
                 continue
 
             equity_base = equity_total_eur
-            riesgo_eur = equity_base * RIESGO_POR_OPERACION * factor_volatilidad
+            riesgo_eur = equity_base * RIESGO_POR_OPERACION * factor_volatilidad * factor_drawdown
 
             max_heat_eur = equity_base * MAX_RIESGO_TOTAL_ABIERTO
             disponible_heat = max_heat_eur - heat_actual_eur
@@ -805,7 +849,7 @@ for señal in señales_ordenadas:
                 enviar_telegram(
                     f"🟢 <b>ORDEN DE COMPRA ENVIADA</b>\nActivo: {ticker_base}\nSector: {sector_actual}\n"
                     f"Cantidad: {cantidad_a_comprar}\nRiesgo: {riesgo_eur:.2f} EUR\nSentimiento: {sentimiento:.2f}\n"
-                    f"Factor volatilidad: {factor_volatilidad}"
+                    f"Factor volatilidad: {factor_volatilidad}\nFactor drawdown: {factor_drawdown}"
                 )
 
                 meta = cargar_meta()
@@ -821,7 +865,8 @@ for señal in señales_ordenadas:
                     "sentimiento": round(sentimiento, 2),
                     "master_score": round(float(señal.get('master_score', 0) or 0), 4),
                     "stop_estimado_usd": round(stop_estimado, 2),
-                    "riesgo_eur": round(riesgo_eur, 2)
+                    "riesgo_eur": round(riesgo_eur, 2),
+                    "slippage_auditado": False
                 }
                 guardar_meta(meta)
 
