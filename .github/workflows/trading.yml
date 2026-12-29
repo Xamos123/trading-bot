@@ -91,6 +91,7 @@ jobs:
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
+          git config --local advice.skippedCherryPicks false
 
           for f in cooldowns.json posiciones_meta.json estado_diario.json historial_equity.json sectores_cache.json bargo_vistos.json trades_log.json metricas.json circuit_breaker.json; do
             if [ -f "$f" ]; then
