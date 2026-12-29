@@ -460,17 +460,17 @@ def ejecutar_guardian():
                         necesita_actualizar = True
                         break
 
-                                   if necesita_actualizar:
-                        for orden in ordenes_actuales:
-                            cancelar_orden(orden['id'])
-                        if colocar_stop(ticker_t212, nuevo_stop, cantidad):
-                            print(f"Stop actualizado para {ticker_alpaca}: {nuevo_stop} ({cantidad} acc.)")
-                            enviar_telegram(
-                                f"🛡️ <b>STOP ACTUALIZADO</b>\nActivo: {ticker_alpaca}\n"
-                                f"Nuevo Stop: {nuevo_stop} USD\nCantidad protegida: {cantidad} acc."
-                            )
-                    else:
-                        print(f"✅ Stop vigente para {ticker_alpaca}: {max_stop_existente} USD ({cantidad} acc.) | Nuevo calculado: {nuevo_stop} USD")
+                if necesita_actualizar:
+                    for orden in ordenes_actuales:
+                        cancelar_orden(orden['id'])
+                    if colocar_stop(ticker_t212, nuevo_stop, cantidad):
+                        print(f"Stop actualizado para {ticker_alpaca}: {nuevo_stop} ({cantidad} acc.)")
+                        enviar_telegram(
+                            f"🛡️ <b>STOP ACTUALIZADO</b>\nActivo: {ticker_alpaca}\n"
+                            f"Nuevo Stop: {nuevo_stop} USD\nCantidad protegida: {cantidad} acc."
+                        )
+                else:
+                    print(f"✅ Stop vigente para {ticker_alpaca}: {max_stop_existente} USD ({cantidad} acc.) | Nuevo calculado: {nuevo_stop} USD")
         except Exception as e:
             print(f"Error en Chandelier para {ticker_t212}: {e}")
 
