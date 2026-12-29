@@ -499,4 +499,14 @@ def ejecutar_guardian():
                     else:
                         print(f"🚨 CRÍTICO: no se pudo recolocar stop de {ticker_alpaca} tras cancelar el anterior.")
                         enviar_telegram(
-                            f"🚨 <b>ALERTA CRÍTICA</b>\nNo se pudo
+                            f"🚨 <b>ALERTA CRÍTICA</b>\nNo se pudo colocar el stop de {ticker_alpaca}.\n"
+                            f"Posición temporalmente SIN STOP. Revisa T212 y coloca stop manualmente."
+                        )
+                else:
+                    print(f"✅ Stop vigente para {ticker_alpaca}: {max_stop_existente} USD ({cantidad} acc.) | Nuevo calculado: {nuevo_stop} USD")
+        except Exception as e:
+            print(f"Error en Chandelier para {ticker_t212}: {e}")
+
+if __name__ == "__main__":
+    print("🤖 GUARDIÁN EJECUTÁNDOSE (Entorno GitHub).")
+    ejecutar_guardian()
