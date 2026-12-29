@@ -337,4 +337,205 @@ def ejecutar_guardian():
                 precio_senal = float(precio_senal)
                 slippage_pct = (precio_medio / precio_senal) - 1
                 info_meta['slippage_pct'] = round(slippage_pct, 4)
-                info_meta['precio_entrada_real
+                info_meta['precio_entrada_real_usd'] = round(precio_medio, 2)
+                if abs(slippage_pct) > 0.02:
+                    enviar_telegram(
+                        f"⚠️ <b>SLIPPAGE ALTO</b>\nActivo: {ticker_alpaca}\n"
+                        f"Señal: {precio_senal:.2f} USD\nEjecución: {precio_medio:.2f} USD\n"
+                        f"Desviación: {slippage_pct*100:.2f}%"
+                    )
+                info_meta['slippage_auditado'] = True
+                changed_meta = True
+
+        if changed_meta:
+            if info_meta.get('stop_inicial_usd') and precio_medio > 0:
+                try:
+                    info_meta['R_usd'] = round(max(precio_medio - float(info_meta['stop_inicial_usd']), precio_medio * 0.01), 4)
+                except Exception:
+                    pass
+            guardar_meta(meta)
+
+        ordenes_actuales = stops_de_ticker(ordenes_todas, ticker_t212)
+
+        try:
+            dias_abiertos = (ahora_madrid().replace(tzinfo=None) - datetime.strptime(info_meta['fecha_entrada'], '%Y-%m-%d')).days
+        except Exception:
+            dias_abiertos = 0
+        beneficio_pct = (precio_actual - precio_medio) / precio_medio if precio_medio > 0 else 0
+
+        if not abierto:
+            sin_stop = (not ordenes_actuales)
+            qty_cubierta = 0.0
+            if ordenes_actuales:
+                try:
+                    qty_cubierta = sum(abs(float(o.get('quantity', 0) or 0)) for o in ordenes_actuales)
+                except Exception:
+                    qty_cubierta = 0.0
+            if sin_stop or abs(qty_cubierta - cantidad) > 1e-4:
+                alerta_fecha = info_meta.get('alerta_sin_stop_fecha')
+                if alerta_fecha != hoy_madrid_str():
+                    enviar_telegram(
+                        f"🚨 <b>POSICIÓN SIN STOP (mercado cerrado)</b>\nActivo: {ticker_alpaca}\n"
+                        f"Cantidad: {cantidad} | Cubierta: {qty_cubierta}\nSe colocará/actualizará en la próxima apertura."
+                    )
+                    info_meta['alerta_sin_stop_fecha'] = hoy_madrid_str()
+                    guardar_meta(meta)
+            print(f"⏸️ Mercado cerrado. No se modifica la posición {ticker_alpaca}.")
+            continue
+
+        if dias_abiertos >= DIAS_SALIDA_POR_TIEMPO and beneficio_pct < 0.01:
+            if vender_acciones(ticker_t212, cantidad):
+                enviar_telegram(
+                    f"⏰ <b>SALIDA POR TIEMPO</b>\nActivo: {ticker_alpaca}\n"
+                    f"{dias_abiertos} días plano. Cerrando posición."
+                )
+                for o in ordenes_actuales:
+                    cancelar_orden(o['id'])
+                guardar_en_cooldown(ticker_alpaca)
+                del meta[ticker_t212]
+                guardar_meta(meta)
+            else:
+                enviar_telegram(f"⚠️ <b>ERROR VENTA TIEMPO</b>\nNo se pudo cerrar {ticker_alpaca} por tiempo. Revisa T212.")
+            continue
+
+        R_usd = float(info_meta.get('R_usd', 0) or 0)
+        if R_usd <= 0:
+            stop_inicial = float(info_meta.get('stop_inicial_usd', 0) or 0)
+            if stop_inicial <= 0 and ordenes_actuales:
+                try:
+                    stop_inicial = float(ordenes_actuales[0].get('stopPrice', 0) or 0)
+                except Exception:
+                    stop_inicial = 0
+            if stop_inicial <= 0:
+                stop_inicial = round(precio_medio * 0.92, 2)
+            info_meta['stop_inicial_usd'] = stop_inicial
+            info_meta['R_usd'] = round(max(precio_medio - stop_inicial, precio_medio * 0.01), 4)
+            guardar_meta(meta)
+            R_usd = float(info_meta['R_usd'])
+
+        target_parcial = precio_medio + 2.0 * R_usd if R_usd > 0 else precio_medio * (1 + BENEFICIO_PARCIAL)
+        parcial_tomado_ahora = False
+        if precio_actual >= target_parcial and not info_meta.get('beneficio_parcial_tomado', False):
+            cantidad_a_vender = cantidad / 2
+            if vender_acciones(ticker_t212, cantidad_a_vender):
+                enviar_telegram(
+                    f"💰 <b>BENEFICIO PARCIAL</b>\nActivo: {ticker_alpaca}\n"
+                    f"Alcanzado 2R ({target_parcial:.2f} USD). Vendida la mitad."
+                )
+                info_meta['beneficio_parcial_tomado'] = True
+                info_meta['cantidad'] = cantidad - cantidad_a_vender
+                guardar_meta(meta)
+                cantidad = cantidad - cantidad_a_vender
+                for o in ordenes_actuales:
+                    cancelar_orden(o['id'])
+                ordenes_actuales = []
+                parcial_tomado_ahora = True
+            else:
+                enviar_telegram(f"⚠️ <b>ERROR BENEFICIO PARCIAL</b>\nNo se pudo vender la mitad de {ticker_alpaca}. Revisa T212.")
+
+        try:
+            req = StockBarsRequest(
+                symbol_or_symbols=ticker_alpaca,
+                timeframe=TimeFrame.Day,
+                start=ahora_madrid() - timedelta(days=60),
+                feed='iex'
+            )
+            bars = alpaca_client.get_stock_bars(req)
+            df = bars.df.reset_index(level=0, drop=True)
+            if df.empty:
+                continue
+
+            df.ta.atr(length=PERIODOS_CHANDELIER, append=True)
+            atr_actual = float(df.iloc[-1][f'ATRr_{PERIODOS_CHANDELIER}'])
+            maximo_reciente = float(df['high'].rolling(window=PERIODOS_CHANDELIER).max().iloc[-1])
+
+            nuevo_stop = round(maximo_reciente - (atr_actual * MULTIPLICADOR_ATR), 2)
+
+            if info_meta.get('beneficio_parcial_tomado', False) and precio_medio > 0:
+                R_usd = float(info_meta.get('R_usd', 0) or 0)
+                if R_usd > 0:
+                    break_even = round(precio_medio + 0.5 * R_usd, 2)
+                else:
+                    break_even = round(precio_medio * 1.001, 2)
+                nuevo_stop = max(nuevo_stop, break_even)
+
+            tope_actual = round(precio_actual * 0.98, 2)
+            if nuevo_stop > tope_actual:
+                nuevo_stop = tope_actual
+
+            if nuevo_stop <= 0:
+                continue
+
+            if parcial_tomado_ahora:
+                ordenes_actuales = stops_de_ticker(obtener_todas_ordenes() or [], ticker_t212)
+
+            if not ordenes_actuales:
+                if colocar_stop(ticker_t212, nuevo_stop, cantidad):
+                    print(f"Stop inicial colocado para {ticker_alpaca}: {nuevo_stop} ({cantidad} acc.)")
+                    enviar_telegram(
+                        f"🛡️ <b>STOP INICIAL COLOCADO</b>\nActivo: {ticker_alpaca}\n"
+                        f"Stop: {nuevo_stop} USD\nCantidad: {cantidad} acc."
+                    )
+                else:
+                    enviar_telegram(
+                        f"🚨 <b>ALERTA CRÍTICA</b>\nNo se pudo colocar el stop INICIAL de {ticker_alpaca}.\n"
+                        f"Posición SIN STOP. Revisa T212."
+                    )
+            else:
+                max_stop_existente = 0.0
+                orden_qty = 0.0
+                for orden in ordenes_actuales:
+                    try:
+                        sp = float(orden.get('stopPrice', 0) or 0)
+                        q = abs(float(orden.get('quantity', 0) or 0))
+                        if sp > max_stop_existente:
+                            max_stop_existente = sp
+                        orden_qty = q
+                    except Exception:
+                        pass
+
+                if abs(orden_qty - cantidad) > 1e-4 and max_stop_existente > 0:
+                    nuevo_stop = max(nuevo_stop, max_stop_existente)
+
+                necesita_actualizar = False
+                for orden in ordenes_actuales:
+                    try:
+                        orden_stop = float(orden.get('stopPrice', 0) or 0)
+                        orden_qty = abs(float(orden.get('quantity', 0) or 0))
+                    except Exception:
+                        orden_stop = 0
+                        orden_qty = 0
+
+                    if (nuevo_stop > orden_stop + 0.01) or (abs(orden_qty - cantidad) > 1e-4) or len(ordenes_actuales) > 1:
+                        necesita_actualizar = True
+                        break
+
+                if necesita_actualizar:
+                    for orden in ordenes_actuales:
+                        cancelar_orden(orden['id'])
+
+                    ok_stop = colocar_stop(ticker_t212, nuevo_stop, cantidad)
+                    if not ok_stop:
+                        time.sleep(3)
+                        ok_stop = colocar_stop(ticker_t212, nuevo_stop, cantidad)
+
+                    if ok_stop:
+                        print(f"Stop actualizado para {ticker_alpaca}: {nuevo_stop} ({cantidad} acc.)")
+                        enviar_telegram(
+                            f"🛡️ <b>STOP ACTUALIZADO</b>\nActivo: {ticker_alpaca}\n"
+                            f"Nuevo Stop: {nuevo_stop} USD\nCantidad protegida: {cantidad} acc."
+                        )
+                    else:
+                        print(f"🚨 CRÍTICO: no se pudo recolocar stop de {ticker_alpaca} tras cancelar el anterior.")
+                        enviar_telegram(
+                            f"🚨 <b>ALERTA CRÍTICA</b>\nNo se pudo colocar el stop de {ticker_alpaca}.\n"
+                            f"Posición temporalmente SIN STOP. Revisa T212 y coloca stop manualmente."
+                        )
+                else:
+                    print(f"✅ Stop vigente para {ticker_alpaca}: {max_stop_existente} USD ({cantidad} acc.) | Nuevo calculado: {nuevo_stop} USD")
+        except Exception as e:
+            print(f"Error en Chandelier para {ticker_t212}: {e}")
+
+if __name__ == "__main__":
+    print("🤖 GUARDIÁN EJECUTÁNDOSE (Entorno GitHub).")
+    ejecutar_guardian()
