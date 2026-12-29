@@ -255,6 +255,17 @@ def ejecutar_guardian():
         enviar_telegram("❌ <b>Error</b>: No se pudo consultar órdenes en T212. Guardián abortado.")
         exit(1)
 
+    # Detectar ventas pendientes (cantidad negativa y no STOP)
+    tickers_venta_pendiente = set()
+    for o in ordenes_todas:
+        try:
+            if (o.get('quantity', 0) or 0) < 0 and o.get('type') != 'STOP':
+                t = (o.get('ticker') or '').strip().upper()
+                if t:
+                    tickers_venta_pendiente.add(t)
+        except Exception:
+            pass
+
     meta = cargar_meta()
 
     tickers_actuales = [p.get('ticker') for p in posiciones if p.get('ticker')]
@@ -271,8 +282,7 @@ def ejecutar_guardian():
     for t in list(meta.keys()):
         if t in tickers_actuales:
             continue
-        if t in tickers_compra_pendiente:
-            # Orden de compra aún pendiente: conservar meta hasta que se ejecute o cancele
+        if t in tickers_compra_pendiente or t.strip().upper() in tickers_venta_pendiente:
             continue
         info = meta.get(t, {})
         if not info.get('visto_en_cartera', False):
@@ -293,6 +303,9 @@ def ejecutar_guardian():
     for posicion in posiciones:
         ticker_t212 = posicion.get('ticker')
         if not ticker_t212:
+            continue
+        if ticker_t212.strip().upper() in tickers_venta_pendiente:
+            print(f"⏳ {ticker_t212} tiene una venta pendiente. No se modifica su stop.")
             continue
         cantidad = float(posicion.get('quantity', 0) or 0)
         if cantidad <= 0:
@@ -330,7 +343,6 @@ def ejecutar_guardian():
             info_meta['cantidad'] = cantidad
             changed_meta = True
 
-        # Auditoría de slippage (una vez por posición)
         if not info_meta.get('slippage_auditado', False):
             precio_senal = info_meta.get('precio_entrada_senal_usd')
             if precio_senal is not None and float(precio_senal) > 0 and precio_medio > 0:
@@ -513,6 +525,12 @@ def ejecutar_guardian():
                 if necesita_actualizar:
                     for orden in ordenes_actuales:
                         cancelar_orden(orden['id'])
+
+                    # Verificar que realmente no quedan stops antiguos antes de colocar el nuevo
+                    restantes = stops_de_ticker(obtener_todas_ordenes() or [], ticker_t212)
+                    if restantes:
+                        print(f"⚠️ No se cancelaron todos los stops antiguos de {ticker_alpaca}. Se reintentará en la próxima pasada.")
+                        continue
 
                     ok_stop = colocar_stop(ticker_t212, nuevo_stop, cantidad)
                     if not ok_stop:
