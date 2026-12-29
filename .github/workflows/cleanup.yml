@@ -1,0 +1,92 @@
+name: Limpieza de ejecuciones antiguas
+
+on:
+  schedule:
+    # Todos los días a las 03:15 UTC (04:15/05:15 Madrid)
+    - cron: '15 3 * * *'
+  workflow_dispatch:
+    inputs:
+      simular:
+        description: 'Si es true, solo muestra lo que borraría sin borrar nada'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  limpiar-ejecuciones:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Borrar ejecuciones antiguas
+        uses: actions/github-script@v7
+        with:
+          script: |
+            // --- CONFIGURACIÓN ---
+            const DIAS_CONSERVAR = 2;        // Conserva los runs de los últimos 2 días
+            const MIN_POR_WORKFLOW = 10;     // Conserva siempre al menos los 10 últimos de cada workflow
+            const MAX_BORRAR = 200;          // Límite de seguridad por ejecución
+
+            const simular = (context.payload.inputs?.simular || 'false').toLowerCase() === 'true';
+            const cutoff = new Date(Date.now() - DIAS_CONSERVAR * 24 * 60 * 60 * 1000);
+
+            // Obtener todos los runs del repositorio (paginado)
+            const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              per_page: 100
+            });
+
+            // Solo runs finalizados, excluyendo este mismo run
+            const completados = runs
+              .filter(r => r.status === 'completed' && r.id !== context.runId)
+              .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+
+            // Agrupar por workflow
+            const porWorkflow = {};
+            for (const r of completados) {
+              if (!porWorkflow[r.workflow_id]) porWorkflow[r.workflow_id] = [];
+              porWorkflow[r.workflow_id].push(r);
+            }
+
+            let borradas = 0;
+
+            for (const [wfId, lista] of Object.entries(porWorkflow)) {
+              for (let i = 0; i < lista.length; i++) {
+                const run = lista[i];
+                const esReciente = i < MIN_POR_WORKFLOW;
+                const dentroDeDias = new Date(run.created_at) >= cutoff;
+
+                if (esReciente || dentroDeDias) continue;
+
+                if (borradas >= MAX_BORRAR) {
+                  core.warning(`Límite de ${MAX_BORRAR} borrados alcanzado en esta ejecución.`);
+                  break;
+                }
+
+                if (simular) {
+                  core.info(`[SIMULACIÓN] Se borraría run ${run.id} (${run.name} #${run.run_number}, ${run.created_at})`);
+                } else {
+                  try {
+                    await github.rest.actions.deleteWorkflowRun({
+                      owner: context.repo.owner,
+                      repo: context.repo.repo,
+                      run_id: run.id
+                    });
+                    core.info(`Borrado run ${run.id} (${run.name} #${run.run_number}, ${run.created_at})`);
+                  } catch (err) {
+                    core.warning(`No se pudo borrar run ${run.id}: ${err.message}`);
+                  }
+                }
+                borradas++;
+              }
+            }
+
+            core.info(`Total ${simular ? 'a borrar (simulación)' : 'borradas'}: ${borradas}. Runs completados encontrados: ${completados.length}.`);
