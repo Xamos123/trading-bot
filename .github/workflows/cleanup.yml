@@ -30,7 +30,7 @@ jobs:
         with:
           script: |
             // --- CONFIGURACIÓN ---
-            const DIAS_CONSERVAR = 2;        // Conserva los runs de los últimos 2 días
+            const DIAS_CONSERVAR = 1;        // Conserva los runs de los últimos 2 días
             const MIN_POR_WORKFLOW = 10;     // Conserva siempre al menos los 10 últimos de cada workflow
             const MAX_BORRAR = 200;          // Límite de seguridad por ejecución
 
