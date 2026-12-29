@@ -40,7 +40,6 @@ if faltan:
 # Real: https://live.trading212.com/api/v0
 T212_BASE_URL = "https://demo.trading212.com/api/v0"
 
-# --- KILL SWITCH ---
 if os.environ.get("STOP_TRADING") == "1" or os.path.exists("STOP_TRADING"):
     print("🛑 STOP_TRADING activo. El bot no operará.")
     exit(0)
@@ -52,6 +51,7 @@ MAX_INVERSION_TOTAL = 0.60
 MAX_RIESGO_TOTAL_ABIERTO = 0.045
 MAX_OPERACIONES_DIA = 2
 MAX_POSICIONES_ABIERTAS = 5
+MAX_POSICIONES_POR_SECTOR = 2
 DIAS_COOLDOWN = 3
 DIAS_MAX_SEÑAL_BARGO = 45
 UMBRAL_SENTIMIENTO_VENTA = -0.20
@@ -63,6 +63,7 @@ MAX_EXTENSION_SMA20 = 1.10
 MIN_VELAS_REQUERIDAS = 200
 MAX_DIAS_VELA_ANTIGUA = 5
 DIAS_RS = 60
+MIN_ADTV_IEX_USD = 300000
 
 SPY_ATR_ALTO = 0.025
 SPY_ATR_EXTREMO = 0.035
@@ -563,7 +564,6 @@ if cuenta is None:
 saldo_free_eur = cuenta['free']
 equity_total_eur = cuenta['total']
 
-# Circuit breaker y drawdown SIEMPRE, aunque el mercado esté bajista o sea festivo
 cb, caida, pausa_activa, pausado_hasta, factor_drawdown = evaluar_circuit_breaker(equity_total_eur)
 
 if not es_dia_de_bolsa_manana():
@@ -651,6 +651,8 @@ if tickers_bloqueados is None:
     enviar_telegram("❌ <b>Error</b>: No se pudo consultar cartera/órdenes. Bot abortado.")
     exit(1)
 
+meta_global = cargar_meta()
+
 inversion_actual_eur = 0.0
 if cambio_usd > 0:
     inversion_actual_eur = sum(p['quantity'] * p['currentPrice'] for p in posiciones_dict.values()) / cambio_usd
@@ -664,47 +666,74 @@ print(f"Estado diario: {estado_diario}")
 print(f"Circuit breaker: máx {cb['equity_max']:.2f} | caída {caida*100:.2f}% | pausa activa: {pausa_activa} | factor_drawdown: {factor_drawdown}\n")
 
 if pausa_activa:
-    print(f"🛑 Circuit breaker activo hasta {pausado_hasta}. No se compran nuevas posiciones (sí se procesan cierres por señal bajista).")
+    print(f"🛑 Circuit breaker activo hasta {pausado_hasta}. No se compran nuevas posiciones.")
 
-# --- 8. BUCLE PRINCIPAL ---
+# --- 8A. CIERRES POR SEÑAL BAJISTA (independientes de límites de compra) ---
 for señal in señales_ordenadas:
+    if señal.get('direction') != 'BEARISH':
+        continue
     ticker_base = señal['ticker']
-    direccion = señal['direction']
+    if ticker_base not in posiciones_dict:
+        continue
     trade_key = señal.get('trade_key', '')
     ticker_t212 = f"{ticker_base}_US_EQ"
-
-    if ticker_base in posiciones_dict and direccion == 'BEARISH':
-        pos = posiciones_dict[ticker_base]
-        sentimiento = sentimiento_noticias(ticker_base)
-        print(f"--- {ticker_base} en cartera con BEARISH | Sentimiento: {sentimiento:.2f} ---")
-        if sentimiento <= UMBRAL_SENTIMIENTO_VENTA:
-            qty = pos['quantity']
-            precio_salida = pos['currentPrice']
-            precio_entrada = pos['averagePrice']
-            print(f"📉 Cerrando {qty} acciones de {ticker_base}.")
-            resp_venta = peticion_segura(
-                f"{T212_BASE_URL}/equity/orders/market", auth_obj=t212_auth, metodo="POST",
-                json_data={"ticker": ticker_t212, "quantity": -abs(qty)}
-            )
-            if resp_venta:
-                cancelar_stops_ticker(ticker_t212)
-                cooldowns[ticker_base] = hoy_madrid_str()
-                guardar_cooldowns(cooldowns)
-                pnl_pct = (precio_salida - precio_entrada) / precio_entrada if precio_entrada > 0 else 0
-                enviar_telegram(f"🔴 <b>CIERRE POR SEÑAL BAJISTA</b>\nActivo: {ticker_base}\nCantidad: {qty}\nSentimiento: {sentimiento:.2f}\nPnL: {pnl_pct*100:.2f}%")
-                del posiciones_dict[ticker_base]
-                tickers_bloqueados.discard(ticker_base)
-                if trade_key and trade_key not in vistos_set:
-                    bargo_vistos.append(trade_key); vistos_set.add(trade_key); guardar_bargo_vistos(bargo_vistos)
-            else:
-                print(f"No se pudo cerrar {ticker_base}.")
-                enviar_telegram(f"⚠️ <b>ERROR CIERRE</b>\nNo se pudo cerrar {ticker_base} por señal bajista. Revisa T212.")
+    pos = posiciones_dict[ticker_base]
+    sentimiento = sentimiento_noticias(ticker_base)
+    print(f"--- {ticker_base} en cartera con BEARISH | Sentimiento: {sentimiento:.2f} ---")
+    if sentimiento <= UMBRAL_SENTIMIENTO_VENTA:
+        qty = pos['quantity']
+        precio_salida = pos['currentPrice']
+        precio_entrada = pos['averagePrice']
+        print(f"📉 Cerrando {qty} acciones de {ticker_base}.")
+        resp_venta = peticion_segura(
+            f"{T212_BASE_URL}/equity/orders/market", auth_obj=t212_auth, metodo="POST",
+            json_data={"ticker": ticker_t212, "quantity": -abs(qty)}
+        )
+        if resp_venta:
+            cancelar_stops_ticker(ticker_t212)
+            cooldowns[ticker_base] = hoy_madrid_str()
+            guardar_cooldowns(cooldowns)
+            pnl_pct = (precio_salida - precio_entrada) / precio_entrada if precio_entrada > 0 else 0
+            enviar_telegram(f"🔴 <b>CIERRE POR SEÑAL BAJISTA</b>\nActivo: {ticker_base}\nCantidad: {qty}\nSentimiento: {sentimiento:.2f}\nPnL: {pnl_pct*100:.2f}%")
+            del posiciones_dict[ticker_base]
+            tickers_bloqueados.discard(ticker_base)
+            if ticker_t212 in meta_global:
+                del meta_global[ticker_t212]
+                guardar_meta(meta_global)
+            if trade_key and trade_key not in vistos_set:
+                bargo_vistos.append(trade_key); vistos_set.add(trade_key); guardar_bargo_vistos(bargo_vistos)
         else:
-            print("Sentimiento no suficientemente negativo. No se vende.")
+            print(f"No se pudo cerrar {ticker_base}.")
+            enviar_telegram(f"⚠️ <b>ERROR CIERRE</b>\nNo se pudo cerrar {ticker_base} por señal bajista. Revisa T212.")
+    else:
+        print("Sentimiento no suficientemente negativo. No se vende.")
+    print("-" * 50)
+
+# Recalcular estado tras posibles cierres
+if cambio_usd > 0:
+    inversion_actual_eur = sum(p['quantity'] * p['currentPrice'] for p in posiciones_dict.values()) / cambio_usd
+heat_actual_eur = calcular_riesgo_abierto_eur(posiciones_dict, cambio_usd, stops_por_ticker)
+num_posiciones_abiertas = len(posiciones_dict)
+
+sector_counts = {}
+for base, pos in posiciones_dict.items():
+    sec = None
+    info = meta_global.get(pos['ticker_t212'], {})
+    sec = info.get('sector')
+    if not sec:
+        sec = obtener_sector(base)
+    if sec:
+        sector_counts[sec] = sector_counts.get(sec, 0) + 1
+
+# --- 8B. COMPRAS BULLISH ---
+for señal in señales_ordenadas:
+    if señal.get('direction') != 'BULLISH':
         continue
 
-    if direccion != 'BULLISH':
-        continue
+    ticker_base = señal['ticker']
+    direccion = 'BULLISH'
+    trade_key = señal.get('trade_key', '')
+    ticker_t212 = f"{ticker_base}_US_EQ"
 
     if pausa_activa:
         continue
@@ -713,7 +742,7 @@ for señal in señales_ordenadas:
         print(f"🛑 Límite de {MAX_OPERACIONES_DIA} operaciones diarias alcanzado.")
         break
 
-    if len(posiciones_dict) >= MAX_POSICIONES_ABIERTAS:
+    if num_posiciones_abiertas >= MAX_POSICIONES_ABIERTAS:
         print(f"🛑 Máximo de {MAX_POSICIONES_ABIERTAS} posiciones abiertas alcanzado.")
         break
 
@@ -736,6 +765,9 @@ for señal in señales_ordenadas:
         continue
     if sector_actual in estado_diario['sectores']:
         print(f"🏭 Sector {sector_actual} ya comprado hoy. Saltando {ticker_base}.")
+        continue
+    if sector_counts.get(sector_actual, 0) >= MAX_POSICIONES_POR_SECTOR:
+        print(f"🏭 Sector {sector_actual} ya tiene {sector_counts.get(sector_actual, 0)} posiciones abiertas (máx {MAX_POSICIONES_POR_SECTOR}). Saltando.")
         continue
 
     print(f"--- Analizando {ticker_base} (Sector: {sector_actual} | Señal: {direccion}) ---")
@@ -770,6 +802,16 @@ for señal in señales_ordenadas:
 
         u = df.iloc[-1]
         close_val = float(u['close'])
+
+        # Filtro de liquidez (ADTV sobre volumen IEX)
+        try:
+            vol_avg = df['volume'].rolling(window=20).mean().iloc[-1]
+            adtv_usd = float(vol_avg) * close_val if pd.notna(vol_avg) else 0.0
+        except Exception:
+            adtv_usd = 0.0
+        if adtv_usd < MIN_ADTV_IEX_USD:
+            print(f"🚫 Liquidez insuficiente (ADTV IEX ${adtv_usd:,.0f} < ${MIN_ADTV_IEX_USD:,.0f}). Saltando.")
+            continue
 
         # Filtro de Fuerza Relativa vs SPY
         if spy_ret_60 is not None and len(df) > DIAS_RS:
@@ -852,8 +894,7 @@ for señal in señales_ordenadas:
                     f"Factor volatilidad: {factor_volatilidad}\nFactor drawdown: {factor_drawdown}"
                 )
 
-                meta = cargar_meta()
-                meta[ticker_t212] = {
+                meta_global[ticker_t212] = {
                     "fecha_entrada": hoy_madrid_str(),
                     "precio_entrada": round(close_val, 2),
                     "precio_entrada_senal_usd": round(close_val, 2),
@@ -866,9 +907,10 @@ for señal in señales_ordenadas:
                     "master_score": round(float(señal.get('master_score', 0) or 0), 4),
                     "stop_estimado_usd": round(stop_estimado, 2),
                     "riesgo_eur": round(riesgo_eur, 2),
-                    "slippage_auditado": False
+                    "slippage_auditado": False,
+                    "visto_en_cartera": False
                 }
-                guardar_meta(meta)
+                guardar_meta(meta_global)
 
                 estado_diario['operaciones'] += 1
                 estado_diario['sectores'].append(sector_actual)
@@ -881,6 +923,8 @@ for señal in señales_ordenadas:
                 saldo_free_eur -= (cantidad_a_comprar * close_val / cambio_usd)
                 inversion_actual_eur += (cantidad_a_comprar * close_val / cambio_usd)
                 heat_actual_eur += riesgo_eur
+                sector_counts[sector_actual] = sector_counts.get(sector_actual, 0) + 1
+                num_posiciones_abiertas += 1
             else:
                 print(f"Error al comprar {ticker_base}.")
                 enviar_telegram(
