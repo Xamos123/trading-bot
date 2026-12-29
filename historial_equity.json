@@ -7,8 +7,9 @@
     },
     {
         "fecha": "2026-12-29",
-        "equity_eur": 4990.0,
+        "equity_eur": 4997.2,
         "cash_eur": 4039.14,
-        "spy_close": 738.63
+        "spy_close": 736.88,
+        "spy_atr_pct": 0.0145
     }
 ]
