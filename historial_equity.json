@@ -11,5 +11,12 @@
         "cash_eur": 4039.14,
         "spy_close": 736.21,
         "spy_atr_pct": 0.0147
+    },
+    {
+        "fecha": "2026-12-30",
+        "equity_eur": 4976.52,
+        "cash_eur": 4039.14,
+        "spy_close": 729.58,
+        "spy_atr_pct": 0.0147
     }
 ]
